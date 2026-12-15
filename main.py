@@ -6,7 +6,8 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QGraphicsView, QGraphicsScene,
     QToolBar, QFileDialog, QFrame, QFontDialog, QColorDialog,
     QMessageBox, QGraphicsTextItem, QDialog, QInputDialog,
-    QVBoxLayout, QHBoxLayout, QListWidget, QPushButton, QLabel
+    QVBoxLayout, QHBoxLayout, QListWidget, QPushButton, QLabel,
+    QCheckBox, QDoubleSpinBox, QFormLayout
 )
 from PySide6.QtCore import Qt, QSize, QPointF, QRectF, QTimer
 from PySide6.QtGui import (
@@ -15,6 +16,7 @@ from PySide6.QtGui import (
     QTextCursor, QTextCharFormat, QPen, QPixmap,
     QTextOption, QKeySequence
 )
+from PySide6.QtPrintSupport import QPrinter, QPrintDialog, QPrintPreviewDialog
 
 # ======================================================
 # PATHS / ÍCONES
@@ -857,7 +859,7 @@ class InfiniteCanvas(QGraphicsView):
                         if item.isSelected() and item.pos() != original_pos:
                             cmd = MoveItemCommand(item, original_pos, item.pos(), "Mover objeto")
                             main_window.undo_stack.push(cmd)
-            
+
             # Resetar estado de drag
             self._dragging_item = None
             self._drag_start_pos = None
@@ -1242,6 +1244,51 @@ class ExportPreviewDialog(QDialog):
 
 
 # ======================================================
+# DIÁLOGO DE OPÇÕES DE IMPRESSÃO
+# ======================================================
+class PrintOptionsDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Opções de Impressão")
+        self.setMinimumWidth(360)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.divide_cb = QCheckBox("Dividir em mais de uma página")
+        self.divide_cb.setChecked(False)
+        form.addRow(self.divide_cb)
+        self.increase_spin = QDoubleSpinBox()
+        self.increase_spin.setRange(-90.0, 500.0)
+        self.increase_spin.setDecimals(1)
+        self.increase_spin.setSuffix(" %")
+        self.increase_spin.setValue(0.0)
+        self.increase_spin.setToolTip("100% = tamanho atual. Valor é o aumento (pode ser negativo para reduzir).")
+        form.addRow("Aumento (%):", self.increase_spin)
+        self.margin_spin = QDoubleSpinBox()
+        self.margin_spin.setRange(0.0, 10.0)
+        self.margin_spin.setDecimals(2)
+        self.margin_spin.setSuffix(" cm")
+        self.margin_spin.setValue(1.0)
+        form.addRow("Margem (cada folha):", self.margin_spin)
+        layout.addLayout(form)
+        btns = QHBoxLayout()
+        ok_btn = QPushButton("OK")
+        cancel_btn = QPushButton("Cancelar")
+        ok_btn.clicked.connect(self.accept)
+        cancel_btn.clicked.connect(self.reject)
+        btns.addStretch()
+        btns.addWidget(ok_btn)
+        btns.addWidget(cancel_btn)
+        layout.addLayout(btns)
+
+    def get_options(self):
+        return {
+            'divide': self.divide_cb.isChecked(),
+            'increase_percent': self.increase_spin.value(),
+            'margin_cm': self.margin_spin.value(),
+        }
+
+
+# ======================================================
 # JANELA PRINCIPAL
 # ======================================================
 class AmareloMainWindow(QMainWindow):
@@ -1306,7 +1353,6 @@ class AmareloMainWindow(QMainWindow):
             "Excluir": "Delete",
             "Fonte": "",
             "Cores": "",
-            "Alinhar": "D",
             "Temas": "",
             "Localizar": "Ctrl+F",
             # Botões da caixa de diálogo "Conectar ou desconectar" (tecla C).
@@ -1644,6 +1690,7 @@ class AmareloMainWindow(QMainWindow):
         self.act_save = make_action("Salvar.png", "Salvar alterações", self.save_project, "Salvar")
         
         self.act_export = make_action("Exportar.png", "Exportar como imagem", self.export_png, "Exportar")
+        self.act_print = make_action("Imprimir.png", "Imprimir", self.print_map, None)
 
         tb.addSeparator()
 
@@ -1683,7 +1730,6 @@ class AmareloMainWindow(QMainWindow):
 
         tb.addSeparator()
 
-        self.act_align = make_action("Alinhar.png", "Alinhar objetos", self.align_objects, "Alinhar")
         self.act_themes = make_action("Temas.png", "Temas", self.show_themes_dialog, "Temas")
 
         tb.addSeparator()
@@ -1807,9 +1853,7 @@ class AmareloMainWindow(QMainWindow):
         self.act_colors.setEnabled(can_format)
         self.act_export.setEnabled(has_items)
 
-        # Botão Alinhar: habilitado se há 2+ objetos (StyledNode ou MediaItem)
-        alignable = [i for i in sel if isinstance(i, (StyledNode, MediaItem))]
-        self.act_align.setEnabled(len(alignable) >= 2)
+
 
         # Botão Copiar: habilitado se há texto com seleção
         # - Texto com seleção em foco, OU
@@ -2905,81 +2949,6 @@ class AmareloMainWindow(QMainWindow):
             cmd = ToggleShadowCommand(items)
             self.undo_stack.push(cmd)
 
-    # --------------------------------------------------
-    # ALINHAR OBJETOS
-    # --------------------------------------------------
-    def align_objects(self):
-        """Alinha e distribui objetos selecionados conforme seus eixos."""
-        sel = [item for item in self.scene.selectedItems()
-               if isinstance(item, (StyledNode, MediaItem))]
-        if len(sel) < 2:
-            return
-
-        rects = []
-        for item in sel:
-            br = item.boundingRect()
-            pos = item.pos()
-            rects.append((pos.x(), pos.y(), br.width(), br.height()))
-
-        top_ys = [r[1] for r in rects]
-        left_xs = [r[0] for r in rects]
-        avg_top = sum(top_ys) / len(top_ys)
-        avg_left = sum(left_xs) / len(left_xs)
-        threshold = 30.0
-
-        same_horizontal = all(abs(y - avg_top) < threshold for y in top_ys)
-        same_vertical = all(abs(x - avg_left) < threshold for x in left_xs)
-
-        old_positions = {item: item.pos() for item in sel}
-
-        if same_horizontal and not same_vertical:
-            top_y = min(r[1] for r in rects)
-            sorted_items = sorted(zip(sel, rects), key=lambda t: t[1][0])
-            total_width = sum(r[2] for _, r in sorted_items)
-            gaps = len(sorted_items) - 1
-            spacing = total_width / gaps if gaps > 0 else 0
-            current_x = sorted_items[0][1][0]
-            for item, rect in sorted_items:
-                item.prepareGeometryChange()
-                item.setPos(QPointF(current_x, top_y))
-                current_x += rect[2] + spacing
-
-        elif same_vertical and not same_horizontal:
-            left_x = min(r[0] for r in rects)
-            sorted_items = sorted(zip(sel, rects), key=lambda t: t[1][1])
-            total_height = sum(r[3] for _, r in sorted_items)
-            gaps = len(sorted_items) - 1
-            spacing = total_height / gaps if gaps > 0 else 0
-            current_y = sorted_items[0][1][1]
-            for item, rect in sorted_items:
-                item.prepareGeometryChange()
-                item.setPos(QPointF(left_x, current_y))
-                current_y += rect[3] + spacing
-
-        elif same_horizontal and same_vertical:
-            top_y = min(r[1] for r in rects)
-            left_x = min(r[0] for r in rects)
-            for item in sel:
-                item.prepareGeometryChange()
-                item.setPos(QPointF(left_x, top_y))
-
-        else:
-            top_y = min(r[1] for r in rects)
-            sorted_items_h = sorted(zip(sel, rects), key=lambda t: t[1][0])
-            total_width = sum(r[2] for _, r in sorted_items_h)
-            gaps = len(sorted_items_h) - 1
-            spacing = total_width / gaps if gaps > 0 else 0
-            current_x = sorted_items_h[0][1][0]
-            for item, rect in sorted_items_h:
-                item.prepareGeometryChange()
-                item.setPos(QPointF(current_x, top_y))
-                current_x += rect[2] + spacing
-
-        self.scene.update()
-        for item in sel:
-            if item in old_positions and item.pos() != old_positions[item]:
-                self.undo_stack.push(MoveItemCommand(item, old_positions[item], item.pos(), "Alinhar objetos"))
-
     def _update_window_title(self):
         """Atualiza a barra de título: nome.amind - Amarelo Mind ou Amarelo Mind"""
         if self.current_file:
@@ -3274,7 +3243,7 @@ class AmareloMainWindow(QMainWindow):
             "Copiar", "Colar",
             "Adicionar", "Título", "Mídia", "Conectar", "Ocultar", "Excluir",
             "Fonte", "Cores",
-            "Alinhar", "Temas",
+            "Temas",
             "Localizar",
             # Botões da caixa de diálogo aberta pela tecla "Conectar"
             "Conectar ou desconectar objetos", "Desmembrar mapa mental",
@@ -3477,8 +3446,6 @@ class AmareloMainWindow(QMainWindow):
             if hasattr(self, 'act_colors'):
                 self.act_colors.setShortcut(self.custom_shortcuts.get("Cores", ""))
             
-            if hasattr(self, 'act_align'):
-                self.act_align.setShortcut(self.custom_shortcuts.get("Alinhar", ""))
             if hasattr(self, 'act_themes'):
                 self.act_themes.setShortcut(self.custom_shortcuts.get("Temas", ""))
             
@@ -3509,6 +3476,99 @@ class AmareloMainWindow(QMainWindow):
         layout.addLayout(btn_layout)
         
         dialog.exec()
+
+    def print_map(self):
+        if not self.scene.items():
+            return
+        rect = self.scene.itemsBoundingRect().adjusted(-30, -30, 30, 30)
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+        dlg = PrintOptionsDialog(self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        opts = dlg.get_options()
+        scale_factor = 1.0 + (opts['increase_percent'] / 100.0)
+        if scale_factor <= 0.01:
+            scale_factor = 0.01
+        nat_w, nat_h = rect.width(), rect.height()
+        big_w = max(1, int(nat_w * scale_factor))
+        big_h = max(1, int(nat_h * scale_factor))
+        big_img = QImage(big_w, big_h, QImage.Format_ARGB32)
+        big_img.fill(Qt.transparent)
+        pimg = QPainter(big_img)
+        pimg.setRenderHint(QPainter.Antialiasing)
+        pimg.setRenderHint(QPainter.TextAntialiasing)
+        pimg.setRenderHint(QPainter.SmoothPixmapTransform)
+        pimg.scale(scale_factor, scale_factor)
+        pimg.translate(-rect.left(), -rect.top())
+        self.scene.render(pimg, QRectF(0, 0, big_w, big_h), rect, Qt.IgnoreAspectRatio)
+        pimg.end()
+
+        printer = QPrinter(QPrinter.HighResolution)
+        margin_cm = float(opts.get('margin_cm', 1.0))
+        try:
+            from PySide6.QtGui import QPageLayout, QMarginsF
+            layoutp = printer.pageLayout()
+            layoutp.setUnits(QPageLayout.Centimeter)
+            layoutp.setMargins(QMarginsF(margin_cm, margin_cm, margin_cm, margin_cm))
+            printer.setPageLayout(layoutp)
+        except Exception:
+            pass
+        print_dlg = QPrintDialog(printer, self)
+        if print_dlg.exec() != QDialog.Accepted:
+            return
+
+        preview = QPrintPreviewDialog(printer, self)
+        def paint_preview(prn):
+            try:
+                from PySide6.QtGui import QPageLayout, QMarginsF
+                layoutp = prn.pageLayout()
+                layoutp.setUnits(QPageLayout.Centimeter)
+                layoutp.setMargins(QMarginsF(margin_cm, margin_cm, margin_cm, margin_cm))
+                prn.setPageLayout(layoutp)
+            except Exception:
+                pass
+            painter = QPainter(prn)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            try:
+                page_rect_px = prn.pageLayout().paintRectPixels(prn.resolution())
+            except Exception:
+                page_rect_px = prn.pageRect(QPrinter.DevicePixel)
+            tile_w = float(page_rect_px.width())
+            tile_h = float(page_rect_px.height())
+            if tile_w <= 0 or tile_h <= 0:
+                painter.end()
+                return
+            if not opts['divide']:
+                img_w, img_h = float(big_w), float(big_h)
+                scale = min(tile_w / img_w, tile_h / img_h) if img_w > 0 and img_h > 0 else 1.0
+                draw_w = img_w * scale
+                draw_h = img_h * scale
+                x = float(page_rect_px.x()) + (tile_w - draw_w) / 2.0
+                y = float(page_rect_px.y()) + (tile_h - draw_h) / 2.0
+                painter.drawImage(QRectF(x, y, draw_w, draw_h), big_img)
+            else:
+                cols = max(1, int((big_w + int(tile_w) - 1) // int(tile_w))) if int(tile_w) > 0 else 1
+                rows = max(1, int((big_h + int(tile_h) - 1) // int(tile_h))) if int(tile_h) > 0 else 1
+                page_idx = 0
+                for r in range(rows):
+                    for c in range(cols):
+                        if page_idx > 0:
+                            prn.newPage()
+                        src_x = c * tile_w
+                        src_y = r * tile_h
+                        src_w = min(tile_w, float(big_w) - src_x)
+                        src_h = min(tile_h, float(big_h) - src_y)
+                        if src_w <= 0 or src_h <= 0:
+                            continue
+                        src_rect = QRectF(src_x, src_y, src_w, src_h)
+                        dst_rect = QRectF(float(page_rect_px.x()), float(page_rect_px.y()), src_w, src_h)
+                        painter.drawImage(dst_rect, big_img, src_rect)
+                        page_idx += 1
+            painter.end()
+        preview.paintRequested.connect(paint_preview)
+        preview.exec()
 
     def show_help_dialog(self):
         """Abre diálogo de ajuda com dicas de uso"""

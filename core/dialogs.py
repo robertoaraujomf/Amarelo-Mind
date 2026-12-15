@@ -1,9 +1,9 @@
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, 
                                QComboBox, QSpinBox, QPushButton, QGroupBox,
-                               QGridLayout, QWidget, QLineEdit, QSlider)
+                               QGridLayout, QWidget, QLineEdit, QSlider, QCheckBox,
+                               QDialogButtonBox)
 from PySide6.QtGui import QFont, QColor, QTextCharFormat, QFontDatabase
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QDialogButtonBox
 
 
 class FontStyleDialog(QDialog):
@@ -50,11 +50,11 @@ class FontStyleDialog(QDialog):
         format_group = QGroupBox("Formatação")
         format_layout = QGridLayout()
         
-        self.bold_btn = self._make_toggle_btn("Negrito", "B", "bold")
-        self.italic_btn = self._make_toggle_btn("Itálico", "I", "italic")
-        self.underline_btn = self._make_toggle_btn("Sublinhado", "S", "underline")
-        self.strikethrough_btn = self._make_toggle_btn("Tachado", "T", "strikethrough")
-        self.overline_btn = self._make_toggle_btn("Linha Acima", "L", "overline")
+        self.bold_btn = QCheckBox("Negrito")
+        self.italic_btn = QCheckBox("Itálico")
+        self.underline_btn = QCheckBox("Sublinhado")
+        self.strikethrough_btn = QCheckBox("Tachado")
+        self.overline_btn = QCheckBox("Linha Acima")
         
         format_layout.addWidget(self.bold_btn, 0, 0)
         format_layout.addWidget(self.italic_btn, 0, 1)
@@ -91,18 +91,7 @@ class FontStyleDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
     
-    def _make_toggle_btn(self, label, style_char, attr_name):
-        btn = QPushButton(label)
-        btn.setCheckable(True)
-        btn.setMinimumWidth(90)
-        font = QFont()
-        font.setBold(True)
-        btn.setFont(font)
-        btn.clicked.connect(lambda checked, a=attr_name: self._on_format_toggle(a, checked))
-        return btn
-    
-    def _on_format_toggle(self, attr_name, checked):
-        pass
+
     
     def _load_current_format(self):
         if self.current_format:
@@ -131,10 +120,10 @@ class FontStyleDialog(QDialog):
     
     def get_format(self):
         fmt = QTextCharFormat()
-        # Usar QFont completo garante que a formatação da fonte seja aplicada
-        # ao texto selecionado (família, tamanho, negrito, itálico, sublinhado)
         font = self.get_font()
         fmt.setFont(font)
+        # Explicitly set weight to be safe
+        fmt.setFontWeight(QFont.Weight.Bold if self.bold_btn.isChecked() else QFont.Weight.Normal)
         fmt.setFontStrikeOut(self.strikethrough_btn.isChecked())
         fmt.setFontOverline(self.overline_btn.isChecked())
         return fmt
