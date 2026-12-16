@@ -120,6 +120,7 @@ class MindMapNode(QGraphicsRectItem):
         self.text_item.setTextWidth(new_w)
         self.center_text()
         self.update_handle_positions()
+        self._update_connections()
 
     def update_handle_positions(self):
         r = self.rect()
@@ -155,12 +156,16 @@ class MindMapNode(QGraphicsRectItem):
                 self.text_item.setTextInteractionFlags(Qt.NoTextInteraction)
         
         if change == QGraphicsItem.ItemPositionHasChanged:
-            if self.scene():
-                try:
-                    from core.connection import SmartConnection
-                    for item in self.scene().items():
-                        if isinstance(item, SmartConnection) and item.target == self:
-                            item.prepareGeometryChange()
-                            item.update_path()
-                except: pass
+            self._update_connections()
         return super().itemChange(change, value)
+
+    def _update_connections(self):
+        if self.scene():
+            try:
+                from core.connection import SmartConnection
+                for item in self.scene().items():
+                    if isinstance(item, SmartConnection) and (item.source == self or item.target == self):
+                        item.prepareGeometryChange()
+                        item.update_path()
+            except Exception:
+                pass

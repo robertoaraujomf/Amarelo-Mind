@@ -8,6 +8,7 @@ class PersistenceManager:
     
     FILE_EXTENSION = ".amind"
     FILE_VERSION = "1.0"
+    CLIPBOARD_MIME = "application/x-amarelo-mind+json"
     
     def __init__(self, scene=None):
         self.scene = scene
@@ -29,6 +30,69 @@ class PersistenceManager:
             current_font.setPointSize(size)
             node.text.setFont(current_font)
     
+    @staticmethod
+    def _node_to_data(item) -> Dict[str, Any]:
+        """Serializa um StyledNode para o formato de arquivo/clipboard."""
+        return {
+            "id": id(item),
+            "x": item.pos().x(),
+            "y": item.pos().y(),
+            "w": item.rect().width(),
+            "h": item.rect().height(),
+            "text": item.get_text(),
+            "html": item.text.document().toHtml(),  # Salvar HTML completo com formatação
+            "type": item.node_type,
+            "shadow": item.has_shadow,
+            "custom_color": item.custom_color,
+            "is_title": bool(getattr(item, "_is_title", False))
+        }
+
+    def serialize_selection(self, scene):
+        """Monta um payload JSON com os objetos e conexões selecionados.
+
+        Inclui automaticamente os objetos nas pontas de conexões selecionadas
+        e todas as conexões cujas duas pontas estejam entre os objetos
+        selecionados, para que o mapa copiado mantenha a estrutura.
+        Retorna None se não houver nenhum objeto StyledNode selecionado.
+        """
+        from items.shapes import StyledNode
+        from core.connection import SmartConnection
+
+        selected = list(scene.selectedItems())
+        selected_nodes = [i for i in selected if isinstance(i, StyledNode)]
+        selected_conns = [i for i in selected if isinstance(i, SmartConnection)]
+
+        node_set = set(selected_nodes)
+        # Conexões selecionadas sozinhas levam junto seus objetos de ponta.
+        for conn in selected_conns:
+            for endpoint in (conn.source, conn.target):
+                if isinstance(endpoint, StyledNode):
+                    node_set.add(endpoint)
+
+        if not node_set:
+            return None
+
+        nodes_data = []
+        for item in scene.items():
+            if isinstance(item, StyledNode) and item in node_set:
+                nodes_data.append(self._node_to_data(item))
+
+        connections_data = []
+        for item in scene.items():
+            if not isinstance(item, SmartConnection):
+                continue
+            if item.source in node_set and item.target in node_set:
+                connections_data.append({
+                    "source_id": id(item.source),
+                    "target_id": id(item.target),
+                })
+
+        return {
+            "version": self.FILE_VERSION,
+            "nodes": nodes_data,
+            "connections": connections_data,
+        }
+
     def save_to_file(self, file_path: str, scene) -> bool:
         """
         Varre a cena e salva todos os dados em formato JSON
@@ -59,19 +123,7 @@ class PersistenceManager:
             for item in scene.items():
                 if isinstance(item, StyledNode):
                     node_id = id(item)
-                    node_data = {
-                        "id": node_id,
-                        "x": item.pos().x(),
-                        "y": item.pos().y(),
-                        "w": item.rect().width(),
-                        "h": item.rect().height(),
-                        "text": item.get_text(),
-                        "html": item.text.document().toHtml(),  # Salvar HTML completo com formatação
-                        "type": item.node_type,
-                        "shadow": item.has_shadow,
-                        "custom_color": item.custom_color,
-                        "is_title": bool(getattr(item, "_is_title", False))
-                    }
+                    node_data = self._node_to_data(item)
                     data["nodes"].append(node_data)
                     nodes_by_id[node_id] = node_data
                 
@@ -190,28 +242,14 @@ class PersistenceManager:
             print(f"Erro ao carregar projeto: {e}")
             return False
 
-    def import_from_file(self, file_path: str, offset=None):
-        """Importa nós/conexões de um arquivo sem limpar a cena.
+    def import_from_data(self, data, offset=None):
+        """Reconstrói nós/conexões a partir de um dicionário JSON.
 
-        Args:
-            file_path: Caminho do arquivo .amind para importar.
-            offset: Ponto (QPointF) onde o canto superior-esquerdo da caixa
-                do mapa importado será posicionado. Se None, mantém as
-                coordenadas originais do arquivo.
-
-        Returns:
-            tuple: (nodes_map, connections) onde nodes_map mapeia os IDs do
-            arquivo para os novos objetos criados. Retorna (None, None) em caso de erro.
+        Usado tanto para importar arquivos quanto para colar objetos vindos
+        da área de transferência (inclusive de outra instância do app).
         """
         try:
             from core.connection import SmartConnection
-
-            if not os.path.exists(file_path):
-                print(f"Arquivo não encontrado: {file_path}")
-                return None, None
-
-            with open(file_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
 
             nodes_list = data.get("nodes", [])
             nodes = [self._build_node(node_data) for node_data in nodes_list]
@@ -226,8 +264,9 @@ class PersistenceManager:
                         n.setPos(n.pos().x() + dx, n.pos().y() + dy)
 
             nodes_map = {}
-            for node_data, node in zip(nodes_list, nodes):
-                nodes_map[node_data["id"]] = node
+            for index, (node_data, node) in enumerate(zip(nodes_list, nodes)):
+                node_key = node_data.get("id", index)
+                nodes_map[node_key] = node
 
             connections_list = []
             for conn_data in data.get("connections", []):
@@ -239,6 +278,31 @@ class PersistenceManager:
                     )
 
             return nodes_map, connections_list
+        except Exception:
+            return None, None
+
+    def import_from_file(self, file_path: str, offset=None):
+        """Importa nós/conexões de um arquivo sem limpar a cena.
+
+        Args:
+            file_path: Caminho do arquivo .amind para importar.
+            offset: Ponto (QPointF) onde o canto superior-esquerdo da caixa
+                do mapa importado será posicionado. Se None, mantém as
+                coordenadas originais do arquivo.
+
+        Returns:
+            tuple: (nodes_map, connections) onde nodes_map mapeia os IDs do
+            arquivo para os novos objetos criados. Retorna (None, None) em caso de erro.
+        """
+        try:
+            if not os.path.exists(file_path):
+                print(f"Arquivo não encontrado: {file_path}")
+                return None, None
+
+            with open(file_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+
+            return self.import_from_data(data, offset=offset)
         except Exception as e:
             print(f"Erro ao importar projeto: {e}")
             return None, None

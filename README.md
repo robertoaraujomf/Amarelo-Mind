@@ -80,8 +80,8 @@ Selecione o nó e pressione um número de 1-9:
 |------|--------|-----------|
 | Desfazer | Ctrl+Z | Reverter última ação |
 | Refazer | Ctrl+Y | Refazer ação |
-| Copiar | Ctrl+C | Copia texto do nó |
-| Colar | Ctrl+V | Cola texto no nó |
+| Copiar | Ctrl+C | Copia objetos/linhas selecionados (entre instâncias) ou como imagem PNG |
+| Colar | Ctrl+V | Cola objetos/linhas copiados, imagem ou texto no nó |
 | Deletar | Delete | Remove seleção |
 
 ### Objetos

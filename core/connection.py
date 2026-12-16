@@ -39,30 +39,319 @@ class SmartConnection(QGraphicsPathItem):
         self.setSelected(True)
         event.accept()
 
+    # Margem mínima entre a linha e os objetos que ela contorna para não
+    # encostar/cruzar visualmente nos nós.
+    ROUTE_MARGIN = 14.0
+
     def update_path(self, moving_node=None):
-        """Atualiza o caminho com sistema otimizado de roteamento.
-        
-        Args:
-            moving_node: O nó que está se movendo. Se None, ambos os nós são recalculados.
+        """Atualiza o caminho pelo trajeto mais curto que desvia dos objetos.
+
+        A linha sempre usa o menor segmento possível entre os dois objetos.
+        Se o segmento direto cruzar outro objeto, é calculado o menor caminho
+        poligonal que contorna os obstáculos (grafo de visibilidade sobre os
+        cantos expandidos dos obstáculos).
         """
         if not self.source.scene() or not self.target.scene():
             return
 
         source_rect = self.source.sceneBoundingRect()
         target_rect = self.target.sceneBoundingRect()
-        
-        start, end = self._calculate_optimal_anchors(source_rect, target_rect)
-        
-        if not (self._is_valid_point(start) and self._is_valid_point(end)):
+
+        points = self._compute_shortest_route(source_rect, target_rect)
+        if not points or len(points) < 2:
             return
-        
-        dx = end.x() - start.x()
-        dy = end.y() - start.y()
-        distance = math.sqrt(dx*dx + dy*dy)
-        if distance > 10000:
+
+        if not all(self._is_valid_point(p) for p in points):
             return
-        
-        self._update_path_fast(start, end)
+
+        # Evita conexões absurdamente longas (mesma proteção original).
+        min_x = min(p.x() for p in points)
+        max_x = max(p.x() for p in points)
+        min_y = min(p.y() for p in points)
+        max_y = max(p.y() for p in points)
+        if math.hypot(max_x - min_x, max_y - min_y) > 10000:
+            return
+
+        path = QPainterPath()
+        path.moveTo(points[0])
+        for point in points[1:]:
+            path.lineTo(point)
+        self.setPath(path)
+
+    @staticmethod
+    def _side_center_anchors(rect):
+        """Pontos de ancoragem no centro de cada uma das quatro bordas."""
+        cx = rect.center().x()
+        cy = rect.center().y()
+        return [
+            QPointF(rect.right(), cy),
+            QPointF(rect.left(), cy),
+            QPointF(cx, rect.bottom()),
+            QPointF(cx, rect.top()),
+        ]
+
+    @staticmethod
+    def _segment_intersects_rect_interior(p1, p2, rect):
+        """True se o segmento p1-p2 atravessa o interior do retângulo.
+
+        Tocar apenas a borda/canto não conta como interseção, o que permite
+        que o caminho passe exatamente pelos cantos expandidos dos obstáculos
+        e saia das bordas do objeto de origem/destino.
+        """
+        eps = 1e-9
+        dx = p2.x() - p1.x()
+        dy = p2.y() - p1.y()
+        t_min, t_max = 0.0, 1.0
+
+        for coord, delta, lo, hi in (
+            (p1.x(), dx, rect.left(), rect.right()),
+            (p1.y(), dy, rect.top(), rect.bottom()),
+        ):
+            if abs(delta) < eps:
+                # Paralelo ao eixo: só há interior se a coordenada estiver
+                # estritamente dentro da faixa do retângulo.
+                if not (lo < coord < hi):
+                    return False
+                continue
+            t1 = (lo - coord) / delta
+            t2 = (hi - coord) / delta
+            if t1 > t2:
+                t1, t2 = t2, t1
+            if t1 > t_min:
+                t_min = t1
+            if t2 < t_max:
+                t_max = t2
+            if t_max <= t_min + eps:
+                return False
+
+        return (t_max - t_min) > eps and t_max > eps and t_min < 1.0 - eps
+
+    @classmethod
+    def _point_in_rect_interior(cls, point, rect):
+        return (rect.left() < point.x() < rect.right() and
+                rect.top() < point.y() < rect.bottom())
+
+    def _segment_clear(self, p1, p2, source_rect, target_rect, obstacles):
+        """Verifica se o segmento não cruza nenhum objeto (nem origem/destino)."""
+        if abs(p2.x() - p1.x()) < 1e-9 and abs(p2.y() - p1.y()) < 1e-9:
+            return False
+
+        seg_left = min(p1.x(), p2.x()) - 1e-6
+        seg_right = max(p1.x(), p2.x()) + 1e-6
+        seg_top = min(p1.y(), p2.y()) - 1e-6
+        seg_bottom = max(p1.y(), p2.y()) + 1e-6
+
+        for rect in obstacles:
+            if (rect.right() < seg_left or rect.left() > seg_right or
+                    rect.bottom() < seg_top or rect.top() > seg_bottom):
+                continue
+            if self._segment_intersects_rect_interior(p1, p2, rect):
+                return False
+
+        for rect in (source_rect, target_rect):
+            if self._segment_intersects_rect_interior(p1, p2, rect):
+                return False
+        return True
+
+    def _collect_obstacle_rects(self, bounds, margin):
+        """Coleta retângulos dos objetos que podem obstruir a conexão."""
+        if not self.source.scene():
+            return []
+
+        from items.shapes import StyledNode
+        from items.base_node import MindMapNode
+        from items.media import MediaItem
+
+        if bounds is None:
+            items = self.source.scene().items()
+        else:
+            items = self.source.scene().items(bounds)
+
+        obstacles = []
+        for item in items:
+            if item in (self, self.source, self.target):
+                continue
+            if isinstance(item, (StyledNode, MindMapNode, MediaItem)):
+                if not item.isVisible():
+                    continue
+                rect = item.sceneBoundingRect().adjusted(
+                    -margin, -margin, margin, margin)
+                obstacles.append(rect)
+        return obstacles
+
+    def _compute_shortest_route(self, source_rect, target_rect):
+        """Retorna a lista de pontos do caminho mais curto entre os objetos."""
+        margin = self.ROUTE_MARGIN
+        source_anchors = self._side_center_anchors(source_rect)
+        target_anchors = self._side_center_anchors(target_rect)
+        base_bounds = source_rect.united(target_rect)
+
+        # 1) Caminho direto: escolhe o par de âncoras (centro das bordas) com
+        #    a menor distância que não cruze nenhum outro objeto.
+        query_bounds = base_bounds.adjusted(-margin, -margin, margin, margin)
+        obstacles = self._collect_obstacle_rects(query_bounds, margin)
+
+        best = None
+        for start in source_anchors:
+            for end in target_anchors:
+                if not self._segment_clear(start, end, source_rect,
+                                           target_rect, obstacles):
+                    continue
+                distance = math.hypot(end.x() - start.x(), end.y() - start.y())
+                if best is None or distance < best[0] - 1e-6:
+                    best = (distance, start, end)
+
+        if best is not None:
+            return [best[1], best[2]]
+
+        # 2) Sem caminho direto: menor poligonal que contorna os obstáculos.
+        #    A área de busca cresce se necessário para não ficar presa entre
+        #    muitos objetos.
+        for extra in (120.0, 400.0):
+            bounds = base_bounds.adjusted(
+                -(margin + extra), -(margin + extra),
+                margin + extra, margin + extra)
+            obstacles = self._collect_obstacle_rects(bounds, margin)
+            route = self._shortest_visibility_path(
+                source_rect, target_rect,
+                source_anchors, target_anchors, obstacles)
+            if route:
+                return route
+
+        obstacles = self._collect_obstacle_rects(None, margin)
+        route = self._shortest_visibility_path(
+            source_rect, target_rect,
+            source_anchors, target_anchors, obstacles)
+        if route:
+            return route
+
+        # 3) Fallback: menor segmento direto entre as bordas (caso extremo
+        #    de objetos sobrepostos, em que nenhum trajeto livre existe).
+        best_any = None
+        for start in source_anchors:
+            for end in target_anchors:
+                distance = math.hypot(end.x() - start.x(), end.y() - start.y())
+                if best_any is None or distance < best_any[0]:
+                    best_any = (distance, start, end)
+        if best_any is not None:
+            return [best_any[1], best_any[2]]
+        return None
+
+    def _shortest_visibility_path(self, source_rect, target_rect,
+                                  source_anchors, target_anchors, obstacles):
+        """Menor caminho poligonal usando grafo de visibilidade."""
+        vertices = []
+        kinds = []
+
+        for point in source_anchors:
+            vertices.append((point.x(), point.y()))
+            kinds.append('s')
+        for point in target_anchors:
+            vertices.append((point.x(), point.y()))
+            kinds.append('t')
+
+        for rect in obstacles:
+            for corner in (
+                (rect.left(), rect.top()),
+                (rect.right(), rect.top()),
+                (rect.right(), rect.bottom()),
+                (rect.left(), rect.bottom()),
+            ):
+                point = QPointF(corner[0], corner[1])
+                if any(self._point_in_rect_interior(point, other)
+                       for other in obstacles):
+                    continue
+                if (self._point_in_rect_interior(point, source_rect) or
+                        self._point_in_rect_interior(point, target_rect)):
+                    continue
+                vertices.append(corner)
+                kinds.append('o')
+
+        n = len(vertices)
+        if n < 2:
+            return None
+
+        def point(index):
+            return QPointF(vertices[index][0], vertices[index][1])
+
+        adjacency = [[] for _ in range(n)]
+        for i in range(n):
+            for j in range(i + 1, n):
+                # Não conecta duas âncoras do mesmo lado (não é necessário
+                # andar pela borda do próprio objeto).
+                if kinds[i] == 's' and kinds[j] == 's':
+                    continue
+                if kinds[i] == 't' and kinds[j] == 't':
+                    continue
+                p1 = point(i)
+                p2 = point(j)
+                if not self._segment_clear(p1, p2, source_rect,
+                                           target_rect, obstacles):
+                    continue
+                weight = math.hypot(p2.x() - p1.x(), p2.y() - p1.y()) + 0.001
+                adjacency[i].append((j, weight))
+                adjacency[j].append((i, weight))
+
+        dist = [math.inf] * n
+        prev = [None] * n
+        heap = []
+        for i, kind in enumerate(kinds):
+            if kind == 's':
+                dist[i] = 0.0
+                heapq.heappush(heap, (0.0, i))
+
+        goal = None
+        while heap:
+            current_dist, current = heapq.heappop(heap)
+            if current_dist > dist[current] + 1e-9:
+                continue
+            if kinds[current] == 't':
+                goal = current
+                break
+            for neighbor, weight in adjacency[current]:
+                candidate = current_dist + weight
+                if candidate < dist[neighbor] - 1e-9:
+                    dist[neighbor] = candidate
+                    prev[neighbor] = current
+                    heapq.heappush(heap, (candidate, neighbor))
+
+        if goal is None:
+            return None
+
+        indices = []
+        current = goal
+        while current is not None:
+            indices.append(current)
+            current = prev[current]
+        indices.reverse()
+        points = [point(i) for i in indices]
+        return self._simplify_polyline(points)
+
+    @staticmethod
+    def _simplify_polyline(points):
+        """Remove pontos repetidos e vértices colineares do caminho."""
+        cleaned = []
+        for point in points:
+            if (not cleaned or
+                    abs(point.x() - cleaned[-1].x()) > 1e-6 or
+                    abs(point.y() - cleaned[-1].y()) > 1e-6):
+                cleaned.append(point)
+        if len(cleaned) <= 2:
+            return cleaned
+        result = [cleaned[0]]
+        for index in range(1, len(cleaned) - 1):
+            a = result[-1]
+            b = cleaned[index]
+            c = cleaned[index + 1]
+            cross = ((b.x() - a.x()) * (c.y() - b.y()) -
+                     (b.y() - a.y()) * (c.x() - b.x()))
+            dot = ((b.x() - a.x()) * (c.x() - b.x()) +
+                   (b.y() - a.y()) * (c.y() - b.y()))
+            if abs(cross) < 1e-6 and dot >= 0:
+                continue
+            result.append(b)
+        result.append(cleaned[-1])
+        return result
     
     def _calculate_optimal_anchors(self, source_rect, target_rect):
         """Calcula pontos de ancoragem ótimos nas bordas dos objetos."""

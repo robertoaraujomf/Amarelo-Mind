@@ -1,6 +1,7 @@
 import sys
 import os
 import json
+import math
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QGraphicsView, QGraphicsScene,
@@ -9,7 +10,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QListWidget, QPushButton, QLabel,
     QCheckBox, QDoubleSpinBox, QFormLayout
 )
-from PySide6.QtCore import Qt, QSize, QPointF, QRectF, QTimer
+from PySide6.QtCore import (
+    Qt, QSize, QPointF, QRectF, QTimer, QMimeData, QBuffer, QIODevice,
+    QByteArray
+)
 from PySide6.QtGui import (
     QPainter, QColor, QAction, QWheelEvent,
     QUndoStack, QImage, QUndoCommand, QFont,
@@ -1372,6 +1376,10 @@ class AmareloMainWindow(QMainWindow):
 
         self.scene.selectionChanged.connect(self.update_button_states)
         self.scene.changed.connect(self.update_button_states)
+        try:
+            QApplication.clipboard().dataChanged.connect(self.update_button_states)
+        except Exception:
+            pass
         # Conecta sinais de seleção de texto em itens existentes
         self._connect_text_signals()
         self.update_button_states()
@@ -1859,20 +1867,27 @@ class AmareloMainWindow(QMainWindow):
         alignable = [i for i in sel if isinstance(i, (StyledNode, MediaItem))]
         self.act_align.setEnabled(len(alignable) >= 2)
 
-        # Botão Copiar: habilitado se há texto com seleção
-        # - Texto com seleção em foco, OU
-        # - Nó selecionado (copia o texto do nó)
+        # Botão Copiar: habilitado se há texto com seleção OU objetos/linhas
+        # selecionados (copiar objetos para clipboard interno + imagem PNG)
         can_copy = False
         if focus_item and isinstance(focus_item, QGraphicsTextItem):
             if focus_item.textCursor().hasSelection():
                 can_copy = True
-        if has_styled_node:
+        if any(isinstance(item, (StyledNode, MediaItem, SmartConnection))
+               for item in sel):
             can_copy = True
         self.act_copy.setEnabled(can_copy)
 
-        # Botão Colar: habilitado se há texto no clipboard E (foco em texto OU nó selecionado)
-        clipboard_text = QApplication.clipboard().text()
-        can_paste = bool(clipboard_text) and (is_text_in_node or has_styled_node)
+        # Botão Colar: habilitado se há objetos do app no clipboard (inclusive
+        # copiados em outra instância), imagem, ou texto para colar em nó.
+        clipboard = QApplication.clipboard()
+        mime = clipboard.mimeData() if clipboard else None
+        has_internal = bool(
+            mime and mime.hasFormat(self.persistence.CLIPBOARD_MIME))
+        has_image = bool(mime and mime.hasImage())
+        clipboard_text = clipboard.text() if clipboard else ""
+        can_paste = has_internal or has_image or (
+            bool(clipboard_text) and (is_text_in_node or has_styled_node))
         self.act_paste.setEnabled(can_paste)
 
         # Botão Conectar: habilitado se há 1+ objeto selecionado (StyledNode ou MediaItem).
@@ -2758,60 +2773,231 @@ class AmareloMainWindow(QMainWindow):
             title_node.setSelected(True)
         self.update_button_states()
 
+    def _selection_clipboard_items(self):
+        """Objetos e conexões que devem ir para o clipboard na seleção atual."""
+        selected = list(self.scene.selectedItems())
+        object_set = {i for i in selected
+                      if isinstance(i, (StyledNode, MediaItem))}
+        selected_conns = [i for i in selected if isinstance(i, SmartConnection)]
+        # Linhas selecionadas sozinhas levam seus objetos de ponta junto.
+        for conn in selected_conns:
+            for endpoint in (conn.source, conn.target):
+                if isinstance(endpoint, (StyledNode, MediaItem)):
+                    object_set.add(endpoint)
+        if not object_set:
+            return set(), []
+        conns = [c for c in self.scene.items()
+                 if isinstance(c, SmartConnection)
+                 and c.source in object_set and c.target in object_set]
+        return object_set, conns
+
+    def _render_items_to_image(self, items, margin=24):
+        """Renderiza somente os itens indicados (objetos + conexões) em PNG."""
+        items = [i for i in items if i.scene() is self.scene]
+        if not items:
+            return None
+        rect = QRectF(items[0].sceneBoundingRect())
+        for item in items[1:]:
+            rect = rect.united(item.sceneBoundingRect())
+        rect = rect.adjusted(-margin, -margin, margin, margin)
+        if rect.width() <= 0 or rect.height() <= 0:
+            return None
+
+        # Limita tamanho extremo para não estourar memória.
+        scale = 1.0
+        max_dim = 12000.0
+        if max(rect.width(), rect.height()) > max_dim:
+            scale = max_dim / max(rect.width(), rect.height())
+        w = max(1, int(math.ceil(rect.width() * scale)))
+        h = max(1, int(math.ceil(rect.height() * scale)))
+        image = QImage(w, h, QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+
+        scene = self.scene
+        render_set = set(items)
+        previous_selection = list(scene.selectedItems())
+        hidden = []
+        # Esconde os demais itens de topo para a imagem conter só a seleção.
+        for item in scene.items():
+            if item.parentItem() is not None or item in render_set:
+                continue
+            if item.isVisible():
+                item.setVisible(False)
+                hidden.append(item)
+
+        # Limpa a seleção temporariamente (remove alças e destaque laranja)
+        scene.clearSelection()
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.TextAntialiasing)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        try:
+            scene.render(painter, QRectF(0, 0, w, h), rect, Qt.IgnoreAspectRatio)
+        finally:
+            painter.end()
+            for item in hidden:
+                if item.scene() is scene:
+                    item.setVisible(True)
+            scene.clearSelection()
+            for item in previous_selection:
+                if item.scene() is scene:
+                    item.setSelected(True)
+        return image
+
     def copy_content(self):
-        # 1. Tenta copiar de item de texto em foco
+        clipboard = QApplication.clipboard()
+
+        # 1. Texto com seleção ativa dentro de um nó: copia como texto.
         focus_item = self.scene.focusItem()
         if isinstance(focus_item, QGraphicsTextItem) and focus_item.textCursor().hasSelection():
-            QApplication.clipboard().setText(focus_item.textCursor().selectedText())
+            clipboard.setText(focus_item.textCursor().selectedText())
             return
 
-        # 2. Copia texto do nó selecionado
-        sel = [i for i in self.scene.selectedItems() if isinstance(i, StyledNode)]
-        if not sel:
-            return
-        node = sel[0]
-        # Se o texto do nó tiver seleção, usa ela (caso o foco não esteja lá por algum motivo)
-        cursor = node.text.textCursor()
-        if cursor.hasSelection():
-            QApplication.clipboard().setText(cursor.selectedText())
-        else:
-            QApplication.clipboard().setText(node.get_text())
+        # 2. Objetos/linhas selecionados: clipboard interno do app (para colar
+        #    em outra instância) + imagem PNG (para colar em outro aplicativo).
+        object_items, conn_items = self._selection_clipboard_items()
+        render_items = list(object_items) + list(conn_items)
+        payload = self.persistence.serialize_selection(self.scene)
+        image = self._render_items_to_image(render_items) if render_items else None
 
-    def paste_content(self):
-        text = QApplication.clipboard().text()
-        if not text:
-            return
-
-        # 1. Tenta colar em item de texto em foco
-        focus_item = self.scene.focusItem()
-        if isinstance(focus_item, QGraphicsTextItem):
-            parent = focus_item.parentItem()
-            if isinstance(parent, StyledNode):
-                old_html = parent.text.toHtml()
-                cursor = focus_item.textCursor()
-                # Limpar formato antes de colar para evitar realce branco
-                cursor.setCharFormat(QTextCharFormat())
-                cursor.insertText(text)
-                focus_item.setTextCursor(cursor)
-                new_html = parent.text.toHtml()
-                self.undo_stack.push(PasteTextCommand(parent, old_html, new_html, "Colar texto"))
-                self.update_button_states()
+        if payload is None and image is None:
+            # Fallback: cópia de texto simples do nó selecionado.
+            sel = [i for i in self.scene.selectedItems() if isinstance(i, StyledNode)]
+            if not sel:
                 return
-
-        # 2. Cola no nó selecionado
-        sel = [i for i in self.scene.selectedItems() if isinstance(i, StyledNode)]
-        if not sel:
+            node = sel[0]
+            cursor = node.text.textCursor()
+            if cursor.hasSelection():
+                clipboard.setText(cursor.selectedText())
+            else:
+                clipboard.setText(node.get_text())
             return
-        node = sel[0]
+
+        mime = QMimeData()
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            mime.setData(self.persistence.CLIPBOARD_MIME, QByteArray(data))
+        if image is not None and not image.isNull():
+            ba = QByteArray()
+            buf = QBuffer(ba)
+            buf.open(QIODevice.WriteOnly)
+            image.save(buf, "PNG")
+            buf.close()
+            mime.setData("image/png", ba)
+        clipboard.setMimeData(mime)
+        self.update_button_states()
+
+    def _paste_text_in_node(self, node, text_item, text):
         old_html = node.text.toHtml()
-        cursor = node.text.textCursor()
+        cursor = text_item.textCursor()
         # Limpar formato antes de colar para evitar realce branco
         cursor.setCharFormat(QTextCharFormat())
         cursor.insertText(text)
-        node.text.setTextCursor(cursor)
+        text_item.setTextCursor(cursor)
         new_html = node.text.toHtml()
-        self.undo_stack.push(PasteTextCommand(node, old_html, new_html, "Colar texto"))
+        self.undo_stack.push(PasteTextCommand(
+            node, old_html, new_html, "Colar texto"))
         self.update_button_states()
+
+    def _paste_payload(self, data):
+        """Recria na cena os objetos/conexões de um payload do clipboard."""
+        nodes_map, connections = self.persistence.import_from_data(data)
+        if not nodes_map:
+            return False
+
+        nodes = list(nodes_map.values())
+        group_rect = None
+        for node in nodes:
+            r = node.mapRectToScene(node.rect())
+            group_rect = r if group_rect is None else group_rect.united(r)
+
+        offset = QPointF(30.0, 30.0)
+        if group_rect is not None:
+            target = group_rect.translated(offset)
+            view_rect = self.view.mapToScene(
+                self.view.viewport().rect()).boundingRect()
+            # Se o mapa copiado estiver fora da área visível (ex.: outra
+            # instância/zoom), centraliza o conjunto na tela atual.
+            if not view_rect.intersects(target):
+                offset += view_rect.center() - target.center()
+            for node in nodes:
+                node.setPos(node.pos() + offset)
+
+        self.undo_stack.beginMacro("Colar objetos")
+        try:
+            for node in nodes:
+                self.undo_stack.push(AddItemCommand(
+                    self.scene, node, "Colar objeto", self))
+            for conn in connections:
+                self.undo_stack.push(AddItemCommand(
+                    self.scene, conn, "Colar conexão", self))
+        finally:
+            self.undo_stack.endMacro()
+
+        self._connect_text_signals()
+        self.scene.clearSelection()
+        for node in nodes:
+            node.setSelected(True)
+        self.update_button_states()
+        return True
+
+    def paste_content(self):
+        clipboard = QApplication.clipboard()
+        mime = clipboard.mimeData()
+
+        focus_item = self.scene.focusItem()
+        focus_node = None
+        if isinstance(focus_item, QGraphicsTextItem):
+            parent = focus_item.parentItem()
+            if isinstance(parent, StyledNode):
+                focus_node = parent
+
+        # 1. Editando texto e clipboard tem texto: cola texto no nó.
+        if focus_node is not None and mime and mime.hasText():
+            text = clipboard.text()
+            if text:
+                self._paste_text_in_node(focus_node, focus_item, text)
+                return
+
+        # 2. Objetos do Amarelo Mind (funciona entre instâncias do app).
+        if mime and mime.hasFormat(self.persistence.CLIPBOARD_MIME):
+            try:
+                raw = bytes(mime.data(self.persistence.CLIPBOARD_MIME)).decode("utf-8")
+                data = json.loads(raw)
+            except Exception:
+                data = None
+            if data and self._paste_payload(data):
+                return
+
+        # 3. Imagem copiada de outro aplicativo: cola como objeto de mídia.
+        if mime and mime.hasImage():
+            image = clipboard.image()
+            if not image.isNull():
+                pos = self.view.mapToScene(
+                    self.view.viewport().rect().center())
+                item = MediaImageItem(image)
+                rect = item.boundingRect()
+                item.setPos(pos.x() - rect.width() / 2,
+                            pos.y() - rect.height() / 2)
+                self.undo_stack.push(AddItemCommand(
+                    self.scene, item, "Colar imagem", self))
+                self.scene.clearSelection()
+                item.setSelected(True)
+                self.update_button_states()
+                return
+
+        # 4. Texto comum: cola no nó em foco ou selecionado.
+        text = clipboard.text()
+        if not text:
+            return
+        if focus_node is not None:
+            self._paste_text_in_node(focus_node, focus_item, text)
+            return
+        sel = [i for i in self.scene.selectedItems() if isinstance(i, StyledNode)]
+        if not sel:
+            return
+        node = sel[0]
+        self._paste_text_in_node(node, node.text, text)
 
     def change_font(self):
         # Determinar o nó alvo
@@ -3024,11 +3210,19 @@ class AmareloMainWindow(QMainWindow):
                 it.moveBy(target_x - r.center().x(), current_y - r.top())
                 current_y += r.height() + gap
 
+        moved = [item for item in sel if item.pos() != old_positions[item]]
+        # Recalcula o trajeto de todas as conexões ligadas aos objetos movidos
+        # antes de redesenhar, garantindo que as linhas assumam o menor
+        # caminho entre as novas posições.
+        for conn in self.scene.items():
+            if isinstance(conn, SmartConnection) and any(
+                    conn.source is item or conn.target is item for item in moved):
+                conn.prepareGeometryChange()
+                conn.update_path()
         self.scene.update()
-        for item in sel:
-            if item.pos() != old_positions[item]:
-                self.undo_stack.push(MoveItemCommand(
-                    item, old_positions[item], item.pos(), "Alinhar objetos"))
+        for item in moved:
+            self.undo_stack.push(MoveItemCommand(
+                item, old_positions[item], item.pos(), "Alinhar objetos"))
 
     def _update_window_title(self):
         """Atualiza a barra de título: nome.amind - Amarelo Mind ou Amarelo Mind"""
@@ -3740,7 +3934,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.13</b></p>
+<p><b>Versão 1.6.14</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 

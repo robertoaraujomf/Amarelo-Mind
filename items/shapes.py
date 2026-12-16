@@ -321,6 +321,20 @@ class StyledNode(QGraphicsRectItem):
         self._update_media_proxy_geometry()
         self.width = self.rect().width()
         self.height = self.rect().height()
+        self._update_connections()
+
+    def _update_connections(self):
+        """Atualiza todas as conexões ligadas a este nó (origem ou destino)."""
+        if not self.scene():
+            return
+        try:
+            from core.connection import SmartConnection
+            for item in self.scene().items():
+                if isinstance(item, SmartConnection) and (item.source == self or item.target == self):
+                    item.prepareGeometryChange()
+                    item.update_path()
+        except Exception:
+            pass
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemSelectedChange:
@@ -341,16 +355,8 @@ class StyledNode(QGraphicsRectItem):
             if hasattr(main, "alinhar_ativo") and main.alinhar_ativo:
                 pos = value
         if change == QGraphicsItem.ItemPositionHasChanged:
-            # Atualizar APENAS conexões onde este nó é o destino
-            if self.scene():
-                try:
-                    from core.connection import SmartConnection
-                    for item in self.scene().items():
-                        if isinstance(item, SmartConnection) and item.target == self:
-                            item.prepareGeometryChange()
-                            item.update_path()
-                except:
-                    pass
+            # Atualizar TODAS as conexões onde este nó é origem ou destino
+            self._update_connections()
         return super().itemChange(change, value)
 
     def paint(self, painter, option, widget=None):
