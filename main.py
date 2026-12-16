@@ -1353,6 +1353,7 @@ class AmareloMainWindow(QMainWindow):
             "Excluir": "Delete",
             "Fonte": "",
             "Cores": "",
+            "Alinhar": "D",
             "Temas": "",
             "Localizar": "Ctrl+F",
             # Botões da caixa de diálogo "Conectar ou desconectar" (tecla C).
@@ -1730,6 +1731,7 @@ class AmareloMainWindow(QMainWindow):
 
         tb.addSeparator()
 
+        self.act_align = make_action("Alinhar.png", "Alinhar objetos", self.align_objects, "Alinhar")
         self.act_themes = make_action("Temas.png", "Temas", self.show_themes_dialog, "Temas")
 
         tb.addSeparator()
@@ -1853,7 +1855,9 @@ class AmareloMainWindow(QMainWindow):
         self.act_colors.setEnabled(can_format)
         self.act_export.setEnabled(has_items)
 
-
+        # Botão Alinhar: habilitado se há 2+ objetos (StyledNode ou MediaItem)
+        alignable = [i for i in sel if isinstance(i, (StyledNode, MediaItem))]
+        self.act_align.setEnabled(len(alignable) >= 2)
 
         # Botão Copiar: habilitado se há texto com seleção
         # - Texto com seleção em foco, OU
@@ -2949,6 +2953,83 @@ class AmareloMainWindow(QMainWindow):
             cmd = ToggleShadowCommand(items)
             self.undo_stack.push(cmd)
 
+    # --------------------------------------------------
+    # ALINHAR OBJETOS
+    # --------------------------------------------------
+    def align_objects(self):
+        """Alinha os objetos selecionados no eixo compartilhado (horizontal ou
+        vertical), centralizando-os no meio do eixo e distribuindo-os com
+        espaçamento igual."""
+        sel = [item for item in self.scene.selectedItems()
+               if isinstance(item, (StyledNode, MediaItem))]
+        if len(sel) < 2:
+            return
+
+        rects = {item: item.sceneBoundingRect() for item in sel}
+        centers = {item: rects[item].center() for item in sel}
+        xs = [c.x() for c in centers.values()]
+        ys = [c.y() for c in centers.values()]
+        span_x = max(xs) - min(xs)
+        span_y = max(ys) - min(ys)
+        axis_tol = 40.0
+
+        shares_horizontal = span_y <= axis_tol  # centros na mesma linha
+        shares_vertical = span_x <= axis_tol    # centros na mesma coluna
+
+        if shares_horizontal and not shares_vertical:
+            horizontal = True
+        elif shares_vertical and not shares_horizontal:
+            horizontal = False
+        elif shares_horizontal and shares_vertical:
+            # Quase sobrepostos: distribui no eixo de maior extensão.
+            horizontal = span_x >= span_y
+        else:
+            # Sem eixo compartilhado: usa a direção dominante da seleção.
+            horizontal = span_x >= span_y
+
+        old_positions = {item: item.pos() for item in sel}
+
+        if horizontal:
+            ordered = sorted(sel, key=lambda it: centers[it].x())
+            left = min(rects[it].left() for it in ordered)
+            right = max(rects[it].right() for it in ordered)
+            total_w = sum(rects[it].width() for it in ordered)
+            gap = (right - left - total_w) / (len(ordered) - 1)
+            if gap < 0:
+                gap = 0.0
+            span = total_w + gap * (len(ordered) - 1)
+            start = (left + right) / 2.0 - span / 2.0
+            target_y = sum(ys) / len(ys)
+            current_x = start
+            for it in ordered:
+                r = rects[it]
+                it.prepareGeometryChange()
+                it.moveBy(current_x - r.left(), target_y - r.center().y())
+                current_x += r.width() + gap
+        else:
+            ordered = sorted(sel, key=lambda it: centers[it].y())
+            top = min(rects[it].top() for it in ordered)
+            bottom = max(rects[it].bottom() for it in ordered)
+            total_h = sum(rects[it].height() for it in ordered)
+            gap = (bottom - top - total_h) / (len(ordered) - 1)
+            if gap < 0:
+                gap = 0.0
+            span = total_h + gap * (len(ordered) - 1)
+            start = (top + bottom) / 2.0 - span / 2.0
+            target_x = sum(xs) / len(xs)
+            current_y = start
+            for it in ordered:
+                r = rects[it]
+                it.prepareGeometryChange()
+                it.moveBy(target_x - r.center().x(), current_y - r.top())
+                current_y += r.height() + gap
+
+        self.scene.update()
+        for item in sel:
+            if item.pos() != old_positions[item]:
+                self.undo_stack.push(MoveItemCommand(
+                    item, old_positions[item], item.pos(), "Alinhar objetos"))
+
     def _update_window_title(self):
         """Atualiza a barra de título: nome.amind - Amarelo Mind ou Amarelo Mind"""
         if self.current_file:
@@ -3243,7 +3324,7 @@ class AmareloMainWindow(QMainWindow):
             "Copiar", "Colar",
             "Adicionar", "Título", "Mídia", "Conectar", "Ocultar", "Excluir",
             "Fonte", "Cores",
-            "Temas",
+            "Alinhar", "Temas",
             "Localizar",
             # Botões da caixa de diálogo aberta pela tecla "Conectar"
             "Conectar ou desconectar objetos", "Desmembrar mapa mental",
@@ -3445,6 +3526,9 @@ class AmareloMainWindow(QMainWindow):
             
             if hasattr(self, 'act_colors'):
                 self.act_colors.setShortcut(self.custom_shortcuts.get("Cores", ""))
+            
+            if hasattr(self, 'act_align'):
+                self.act_align.setShortcut(self.custom_shortcuts.get("Alinhar", ""))
             
             if hasattr(self, 'act_themes'):
                 self.act_themes.setShortcut(self.custom_shortcuts.get("Temas", ""))
