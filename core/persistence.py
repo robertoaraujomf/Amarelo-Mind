@@ -16,19 +16,8 @@ class PersistenceManager:
     
     def _update_font_from_html(self, node, html):
         """Extrai informações de fonte do HTML e aplica ao widget"""
-        import re
-        
-        # Procurar por informações de fonte no estilo do body
-        body_style_match = re.search(r'<body[^>]*style="[^"]*font-family:([^;]+);[^"]*font-size:(\d+)pt', html)
-        if body_style_match:
-            family = body_style_match.group(1).strip('\'"')
-            size = int(body_style_match.group(2))
-            
-            # Aplicar ao widget
-            current_font = node.text.font()
-            current_font.setFamily(family)
-            current_font.setPointSize(size)
-            node.text.setFont(current_font)
+        from core.font_utils import apply_font_from_html
+        apply_font_from_html(node.text, html)
     
     @staticmethod
     def _node_to_data(item) -> Dict[str, Any]:
@@ -85,21 +74,30 @@ class PersistenceManager:
                 connections_data.append({
                     "source_id": id(item.source),
                     "target_id": id(item.target),
+                    "style": getattr(item, "style_mode", "free"),
                 })
+
+        connection_style = "free"
+        for item in scene.items():
+            if isinstance(item, SmartConnection):
+                connection_style = getattr(item, "style_mode", "free")
+                break
 
         return {
             "version": self.FILE_VERSION,
+            "connection_style": connection_style,
             "nodes": nodes_data,
             "connections": connections_data,
         }
 
-    def save_to_file(self, file_path: str, scene) -> bool:
+    def save_to_file(self, file_path: str, scene, connection_style=None) -> bool:
         """
         Varre a cena e salva todos os dados em formato JSON
         
         Args:
             file_path: Caminho do arquivo para salvar
             scene: Cena a ser salva
+            connection_style: Estilo global das linhas (opcional)
         
         Returns:
             bool: True se salvo com sucesso
@@ -113,6 +111,7 @@ class PersistenceManager:
             
             data = {
                 "version": self.FILE_VERSION,
+                "connection_style": connection_style or "free",
                 "nodes": [],
                 "connections": []
             }
@@ -131,7 +130,8 @@ class PersistenceManager:
                     try:
                         conn_data = {
                             "source_id": id(item.source),
-                            "target_id": id(item.target)
+                            "target_id": id(item.target),
+                            "style": getattr(item, "style_mode", "free"),
                         }
                         data["connections"].append(conn_data)
                     except:
@@ -161,6 +161,8 @@ class PersistenceManager:
         # Usar HTML se disponível para preservar formatação
         html_content = node_data.get("html")
         if html_content:
+            from core.font_utils import normalize_html_fonts
+            html_content = normalize_html_fonts(html_content)
             node.text.setHtml(html_content)
             # Forçar atualização da fonte do widget baseada no HTML
             self._update_font_from_html(node, html_content)
@@ -221,6 +223,7 @@ class PersistenceManager:
             
             # Reconstruir conexões
             connections_list = data.get("connections", [])
+            file_style = data.get("connection_style", "free")
             print(f"DEBUG: Carregando {len(connections_list)} conexões")
             
             for conn_data in connections_list:
@@ -231,12 +234,15 @@ class PersistenceManager:
                 if source_id in self.nodes_map and target_id in self.nodes_map:
                     source = self.nodes_map[source_id]
                     target = self.nodes_map[target_id]
-                    connection = SmartConnection(source, target)
+                    style = conn_data.get("style", file_style)
+                    connection = SmartConnection(source, target, style)
                     scene.addItem(connection)
                     print(f"DEBUG: Conexão criada com sucesso")
                 else:
                     print(f"DEBUG: ERRO - Nós não encontrados: {source_id}, {target_id}")
-            
+
+            if window is not None:
+                window.connection_style = file_style
             return True
         except Exception as e:
             print(f"Erro ao carregar projeto: {e}")
@@ -269,12 +275,14 @@ class PersistenceManager:
                 nodes_map[node_key] = node
 
             connections_list = []
+            file_style = data.get("connection_style", "free")
             for conn_data in data.get("connections", []):
                 source_id = conn_data.get("source_id")
                 target_id = conn_data.get("target_id")
                 if source_id in nodes_map and target_id in nodes_map:
+                    style = conn_data.get("style", file_style)
                     connections_list.append(
-                        SmartConnection(nodes_map[source_id], nodes_map[target_id])
+                        SmartConnection(nodes_map[source_id], nodes_map[target_id], style)
                     )
 
             return nodes_map, connections_list

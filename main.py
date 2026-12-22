@@ -31,7 +31,7 @@ from core.icon_manager import IconManager
 from core.persistence import PersistenceManager
 from core.item_filter import ItemFilter
 from core.positioning import find_best_position_radial
-from core.dialogs import FontStyleDialog, ColorPickerDialog
+from core.dialogs import FontStyleDialog, ColorPickerDialog, ConnectionStyleDialog
 IconManager.set_icons_base(BASE_DIR)
 
 from items.shapes import StyledNode, Handle
@@ -260,38 +260,36 @@ class ChangeNodeStyleCommand(QUndoCommand):
 
 class ChangeTextHtmlCommand(QUndoCommand):
     """Comando para alterar o texto/estilo (HTML) de um nó"""
-    def __init__(self, item, old_html, new_html, description="Alterar texto"):
+    def __init__(self, item, old_html, new_html, description="Alterar texto",
+                 old_font=None, new_font=None):
         super().__init__(description)
         self.item = item
         self.old_html = old_html
         self.new_html = new_html
+        self.old_font = QFont(old_font) if old_font is not None else None
+        self.new_font = QFont(new_font) if new_font is not None else None
 
     def redo(self):
-        self.item.text.setHtml(self.new_html)
-        # Forçar atualização da fonte do widget baseada no HTML
-        self._update_font_from_html(self.new_html)
+        self._apply(self.new_html, self.new_font)
 
     def undo(self):
-        self.item.text.setHtml(self.old_html)
-        # Forçar atualização da fonte do widget baseada no HTML
-        self._update_font_from_html(self.old_html)
-    
-    def _update_font_from_html(self, html):
-        """Extrai informações de fonte do HTML e aplica ao widget"""
-        from PySide6.QtGui import QTextDocument, QFontDatabase
-        import re
-        
-        # Procurar por informações de fonte no estilo do body
-        body_style_match = re.search(r'<body[^>]*style="[^"]*font-family:([^;]+);[^"]*font-size:(\d+)pt', html)
-        if body_style_match:
-            family = body_style_match.group(1).strip('\'"')
-            size = int(body_style_match.group(2))
-            
-            # Aplicar ao widget
-            current_font = self.item.text.font()
-            current_font.setFamily(family)
-            current_font.setPointSize(size)
-            self.item.text.setFont(current_font)
+        self._apply(self.old_html, self.old_font)
+
+    def _apply(self, html, font):
+        from core.font_utils import (
+            apply_font_from_html, normalize_html_fonts, resolve_style_family)
+        html = normalize_html_fonts(html)
+        self.item.text.setHtml(html)
+        if font is not None:
+            font = QFont(font)
+            resolved = resolve_style_family(
+                font.family(), font.bold(), font.italic())
+            if resolved:
+                font.setFamily(resolved)
+            self.item.text.setFont(font)
+        else:
+            apply_font_from_html(self.item.text, html)
+        self.item.refresh_after_font_change()
 
 
 class ChangeFontCommand(QUndoCommand):
@@ -456,6 +454,35 @@ class MoveItemCommand(QUndoCommand):
                         conn.update_path()
             except:
                 pass
+
+class ConnectionStyleCommand(QUndoCommand):
+    """Aplica um estilo a todas as linhas de conexão do arquivo atual."""
+    def __init__(self, window, old_style, new_style, description="Personalizar linhas de conexão"):
+        super().__init__(description)
+        self.window = window
+        self.old_style = old_style
+        self.new_style = new_style
+        self.old_conn_styles = []
+
+    def redo(self):
+        connections = [item for item in self.window.scene.items()
+                       if isinstance(item, SmartConnection)]
+        self.old_conn_styles = [getattr(conn, "style_mode", "free")
+                                for conn in connections]
+        self.window.connection_style = self.new_style
+        for conn in connections:
+            conn.set_style(self.new_style)
+        self.window.scene.update()
+
+    def undo(self):
+        from core.connection import SmartConnection as _SmartConnection
+        connections = [item for item in self.window.scene.items()
+                       if isinstance(item, _SmartConnection)]
+        self.window.connection_style = self.old_style
+        for conn, old_style in zip(connections, self.old_conn_styles):
+            conn.set_style(old_style)
+        self.window.scene.update()
+
 
 class ReplaceMediaCommand(QUndoCommand):
     """Comando para substituir um item de mídia por outro"""
@@ -669,15 +696,22 @@ class InfiniteCanvas(QGraphicsView):
         - Seleciona texto quando clica na caixa de texto
         """
         # Limpar seleção de texto em todos os itens quando clica fora
-        item_clicked = self.itemAt(event.position().toPoint())
-        
+        raw_item = self.itemAt(event.position().toPoint())
+        item_clicked = raw_item
+
+        text_parent = None
+        if isinstance(raw_item, QGraphicsTextItem):
+            candidate = raw_item.parentItem()
+            if isinstance(candidate, StyledNode):
+                text_parent = candidate
+
         # Se clicou em um QGraphicsProxyWidget (controles de mídia), deixa passar o evento
         from PySide6.QtWidgets import QGraphicsProxyWidget
         if isinstance(item_clicked, QGraphicsProxyWidget):
             super().mousePressEvent(event)
             return
         
-        if not isinstance(item_clicked, (StyledNode, Handle)):
+        if not isinstance(item_clicked, (StyledNode, Handle)) and text_parent is None:
             # Clicou fora de qualquer item útil
             # Limpar seleção de texto
             for item in self.scene().items():
@@ -710,6 +744,13 @@ class InfiniteCanvas(QGraphicsView):
         
         # BOTÃO ESQUERDO
         if event.button() == Qt.LeftButton:
+            # Clique na caixa de texto de um nó já selecionado: deixa o
+            # QGraphicsTextItem posicionar o cursor / selecionar texto.
+            if (text_parent is not None and text_parent.isSelected() and
+                    not (event.modifiers() & Qt.ControlModifier)):
+                super().mousePressEvent(event)
+                return
+
             item_clicked = self.itemAt(event.position().toPoint())
             
             # Se clicou em um item
@@ -1326,6 +1367,8 @@ class AmareloMainWindow(QMainWindow):
 
         # Alinhar ativo por padrão
         self.alinhar_ativo = True
+        # Estilo das linhas de conexão do arquivo atual
+        self.connection_style = "free"
         
         # Tema atual e modo claro/escuro
         self.current_theme_name = "Verde"
@@ -1351,8 +1394,8 @@ class AmareloMainWindow(QMainWindow):
             "Colar": "Ctrl+V",
             "Adicionar": "+",
             "Título": "",
-            "Mídia": "",
             "Conectar": "C",
+            "Linhas": "",
             "Ocultar": "Ctrl+O",
             "Excluir": "Delete",
             "Fonte": "",
@@ -1407,7 +1450,7 @@ class AmareloMainWindow(QMainWindow):
         """Executa autosave se houver mudanças e arquivo existir"""
         if self.current_file and self.undo_stack.canUndo():
             try:
-                self.persistence.save_to_file(self.current_file, self.scene)
+                self.persistence.save_to_file(self.current_file, self.scene, self.connection_style)
                 self._update_window_title()  # Mostrar status de salvo
             except Exception as e:
                 print(f"Erro no autosave: {e}")
@@ -1699,7 +1742,7 @@ class AmareloMainWindow(QMainWindow):
         self.act_save = make_action("Salvar.png", "Salvar alterações", self.save_project, "Salvar")
         
         self.act_export = make_action("Exportar.png", "Exportar como imagem", self.export_png, "Exportar")
-        self.act_print = make_action("Imprimir.png", "Imprimir", self.print_map, None)
+        self.act_print = make_action("imprimir.png", "Imprimir", self.print_map, None)
 
         tb.addSeparator()
 
@@ -1724,8 +1767,8 @@ class AmareloMainWindow(QMainWindow):
 
         self.act_add = make_action("Adicionar.png", "Adicionar objeto", self.add_object, "Adicionar")
         self.act_title = make_action("Titulo.png", "Marcar como título", self.toggle_title, "Título")
-        self.act_media = make_action("Midia.png", "Mídia", self.insert_media, "Mídia")
         self.act_connect = make_action("Conectar.png", "Conectar ou desconectar", self.connect_nodes, "Conectar")
+        self.act_lines = make_action("linha.png", "Personalizar linhas de conexão", self.customize_connection_lines, "Linhas")
         
         # Botão ocultar/reexibir
         self.act_hide = make_action("Ocultar.png", "Ocultar ou reexibir objetos", self.toggle_hide_mode, "Ocultar")
@@ -2347,7 +2390,7 @@ class AmareloMainWindow(QMainWindow):
             
             node = StyledNode(new_pos.x(), new_pos.y())
             self.undo_stack.push(AddItemCommand(self.scene, node, "Adicionar objeto", self))
-            connection = SmartConnection(source, node)
+            connection = SmartConnection(source, node, self.connection_style)
             self.undo_stack.push(AddItemCommand(self.scene, connection, "Conectar objeto", self))
             connection.update_path()
         else:
@@ -2367,6 +2410,17 @@ class AmareloMainWindow(QMainWindow):
         node = sel[0]
         node.set_is_title(not node._is_title)
         self.scene.update()
+
+    def customize_connection_lines(self):
+        """Abre a janela modal para personalizar as linhas do arquivo atual."""
+        from core.connection import SmartConnection
+        style, ok = ConnectionStyleDialog.get_style_value(
+            self.connection_style, self)
+        if not ok or not style:
+            return
+        self.undo_stack.push(ConnectionStyleCommand(
+            self, self.connection_style, style))
+        self.update_button_states()
 
     def delete_selected(self):
         to_remove = list(self.scene.selectedItems())
@@ -2438,7 +2492,7 @@ class AmareloMainWindow(QMainWindow):
                 connections_to_remove.append(existing_connection)
             else:
                 # Criar nova conexão
-                connection = SmartConnection(source, target)
+                connection = SmartConnection(source, target, self.connection_style)
                 self.undo_stack.push(AddItemCommand(self.scene, connection, "Conectar nós", self))
         
         # Remover conexões existentes (desconectar)
@@ -2763,7 +2817,7 @@ class AmareloMainWindow(QMainWindow):
         for conn in connections:
             self.undo_stack.push(AddItemCommand(self.scene, conn, "Conectar a outro mapa mental", self))
         if title_node is not None:
-            connection = SmartConnection(obj, title_node)
+            connection = SmartConnection(obj, title_node, self.connection_style)
             self.undo_stack.push(AddItemCommand(self.scene, connection, "Conectar a outro mapa mental", self))
         self.undo_stack.endMacro()
         
@@ -3000,72 +3054,88 @@ class AmareloMainWindow(QMainWindow):
         self._paste_text_in_node(node, node.text, text)
 
     def change_font(self):
-        # Determinar o nó alvo
-        target_node = None
-        
-        # 1. Tentar pegar nó do item com foco (texto sendo editado)
+        # Determinar os nós alvo: o nó em foco (edição de texto) ou todos os
+        # objetos selecionados.
+        focus_node = None
         focus_item = self.scene.focusItem()
         if isinstance(focus_item, QGraphicsTextItem):
             parent = focus_item.parentItem()
             if isinstance(parent, StyledNode):
-                target_node = parent
-        
-        # 2. Se não tem foco, usar o primeiro nó selecionado
-        if not target_node:
-            for item in self.scene.selectedItems():
-                if isinstance(item, StyledNode):
-                    target_node = item
-                    break
-        
-        if not target_node:
+                focus_node = parent
+
+        selected_nodes = [item for item in self.scene.selectedItems()
+                          if isinstance(item, StyledNode)]
+        targets = list(selected_nodes)
+        if focus_node is not None and focus_node not in targets:
+            targets.insert(0, focus_node)
+        if not targets and focus_node is not None:
+            targets = [focus_node]
+        if not targets:
             return
 
-        # Verificar se há seleção de texto
-        cursor = target_node.text.textCursor()
-        has_text_selection = cursor.hasSelection()
+        primary_node = focus_node if focus_node in targets else targets[0]
+
+        # Verificar se há seleção de texto no nó em foco
+        cursor = primary_node.text.textCursor()
+        has_text_selection = (focus_node is primary_node and
+                              cursor.hasSelection() and
+                              len(targets) == 1)
 
         # Capturar o intervalo da seleção ANTES de abrir o diálogo
         selection_start = cursor.selectionStart() if has_text_selection else 0
         selection_end = cursor.selectionEnd() if has_text_selection else 0
 
         # Passar a fonte e o formato do cursor para o diálogo
-        current_font = target_node.text.font()
+        current_font = primary_node.text.font()
         if has_text_selection:
             cf = cursor.charFormat()
             if cf.font().family():
                 current_font = cf.font()
-        cursor_format = None
-        if has_text_selection:
-            cursor_format = cursor.charFormat()
+        cursor_format = cursor.charFormat() if has_text_selection else None
 
         # Abrir diálogo customizado
-        font, fmt, ok = FontStyleDialog.get_font_and_format(current_font, self, cursor_format)
-        
-        if not ok:
-            return
-        
-        old_html = target_node.text.document().toHtml()
-        
-        if has_text_selection:
-            cursor = target_node.text.textCursor()
-            cursor.setPosition(selection_start)
-            cursor.setPosition(selection_end, QTextCursor.KeepAnchor)
+        font, fmt, ok = FontStyleDialog.get_font_and_format(
+            current_font, self, cursor_format)
 
-            cursor.mergeCharFormat(fmt)
-            target_node.text.setTextCursor(cursor)
-        else:
-            target_node.text.setFont(font)
-            cursor.select(cursor.SelectionType.Document)
-            cursor.mergeCharFormat(fmt)
-            target_node.text.setTextCursor(cursor)
-        
-        new_html = target_node.text.document().toHtml()
-        
-        if old_html != new_html:
+        if not ok or fmt is None or font is None:
+            return
+
+        commands = []
+        for target_node in targets:
+            old_html = target_node.text.document().toHtml()
+            old_font = QFont(target_node.text.font())
+
+            if has_text_selection and target_node is primary_node:
+                cursor = QTextCursor(target_node.text.document())
+                cursor.setPosition(selection_start)
+                cursor.setPosition(selection_end, QTextCursor.KeepAnchor)
+                cursor.mergeCharFormat(fmt)
+                target_node.text.setTextCursor(cursor)
+            else:
+                # Aplicar a formatação ao objeto inteiro (documento todo)
+                target_node.text.setFont(font)
+                doc_cursor = QTextCursor(target_node.text.document())
+                doc_cursor.select(QTextCursor.SelectionType.Document)
+                doc_cursor.mergeCharFormat(fmt)
+                doc_cursor.clearSelection()
+                doc_cursor.movePosition(QTextCursor.MoveOperation.End)
+                target_node.text.setTextCursor(doc_cursor)
+
+            target_node.refresh_after_font_change()
+            new_html = target_node.text.document().toHtml()
+            new_font = QFont(target_node.text.font())
+
+            if old_html != new_html or old_font != new_font:
+                commands.append(ChangeTextHtmlCommand(
+                    target_node, old_html, new_html, "Mudar fonte",
+                    old_font=old_font, new_font=new_font))
+
+        if commands:
             self.undo_stack.beginMacro("Mudar fonte")
-            cmd = ChangeTextHtmlCommand(target_node, old_html, new_html, "Mudar fonte")
-            self.undo_stack.push(cmd)
+            for cmd in commands:
+                self.undo_stack.push(cmd)
             self.undo_stack.endMacro()
+        self.scene.update()
 
     def change_colors(self):
         target_node = None
@@ -3249,7 +3319,7 @@ class AmareloMainWindow(QMainWindow):
                 path += ".amind"
             self.current_file = path
 
-        if self.persistence.save_to_file(path, self.scene):
+        if self.persistence.save_to_file(path, self.scene, self.connection_style):
             self.current_file = path
             self.autosave_enabled = True  # Habilitar autosave após primeiro salvamento
             self._update_window_title()
@@ -3516,7 +3586,7 @@ class AmareloMainWindow(QMainWindow):
             "Novo", "Abrir", "Salvar", "Exportar",
             "Desfazer", "Refazer",
             "Copiar", "Colar",
-            "Adicionar", "Título", "Mídia", "Conectar", "Ocultar", "Excluir",
+            "Adicionar", "Título", "Conectar", "Linhas", "Ocultar", "Excluir",
             "Fonte", "Cores",
             "Alinhar", "Temas",
             "Localizar",
@@ -3548,6 +3618,7 @@ class AmareloMainWindow(QMainWindow):
         
         display_names = {
             "Conectar": "Conectar ou desconectar",
+            "Linhas": "Personalizar linhas de conexão",
         }
         for i, name in enumerate(all_buttons):
             table.setItem(i, 0, QTableWidgetItem(display_names.get(name, name)))
@@ -3709,8 +3780,8 @@ class AmareloMainWindow(QMainWindow):
             if hasattr(self, 'act_title'):
                 self.act_title.setShortcut(self.custom_shortcuts.get("Título", ""))
             
-            if hasattr(self, 'act_media'):
-                self.act_media.setShortcut(self.custom_shortcuts.get("Mídia", ""))
+            if hasattr(self, 'act_lines'):
+                self.act_lines.setShortcut(self.custom_shortcuts.get("Linhas", ""))
             
             self.act_connect.setShortcut(self.custom_shortcuts.get("Conectar", ""))
             self.act_delete.setShortcut(self.custom_shortcuts.get("Excluir", ""))
@@ -3874,6 +3945,7 @@ class AmareloMainWindow(QMainWindow):
 <h3>🔗 Conectando nós</h3>
 <ul>
 <li>Selecione dois nós e clique em <b>Conectar</b> para criar uma conexão</li>
+<li>Use <b>Personalizar linhas de conexão</b> para mudar o estilo de todas as linhas do arquivo</li>
 <li>As conexões são automáticas e se ajustam quando você move os nós</li>
 </ul>
 
@@ -3886,7 +3958,7 @@ class AmareloMainWindow(QMainWindow):
 
 <h3>🖼️ Mídia</h3>
 <ul>
-<li>Insira imagens usando o botão <b>Mídia</b></li>
+<li>Cole imagens diretamente na cena</li>
 <li>Arraste e solte imagens diretamente na cena</li>
 <li>Para múltiplas imagens, um slideshow será criado automaticamente</li>
 </ul>
@@ -3934,7 +4006,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.14</b></p>
+<p><b>Versão 1.6.16</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 

@@ -2,7 +2,7 @@
 # Cross-platform build script for Amarelo Mind
 set -e
 
-VERSION="1.6.14"
+VERSION="1.6.16"
 echo "=========================================="
 echo " Amarelo Mind v${VERSION} - Multi-Platform Build"
 echo "=========================================="

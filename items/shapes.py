@@ -427,6 +427,15 @@ class StyledNode(QGraphicsRectItem):
     # CORES E ESTILOS
     # -------------------------------
     def update_color(self):
+        # Uma cor personalizada tem prioridade sobre o estilo predefinido,
+        # inclusive quando o objeto vira título ou deixa de ser título.
+        if self.custom_color:
+            color = QColor(self.custom_color)
+            grad = QLinearGradient(0, 0, 0, max(1.0, self.rect().height()))
+            grad.setColorAt(0, color.lighter(115))
+            grad.setColorAt(1, color.darker(110))
+            self.setBrush(QBrush(grad))
+            return
         if self.node_type in NODE_COLORS:
             colors = NODE_COLORS[self.node_type]
             grad = QLinearGradient(0, 0, 0, self.rect().height())
@@ -469,10 +478,7 @@ class StyledNode(QGraphicsRectItem):
 
     def set_background(self, color):
         self.custom_color = color.name()
-        grad = QLinearGradient(0, 0, 0, self.rect().height())
-        grad.setColorAt(0, color.lighter(115))
-        grad.setColorAt(1, color.darker(110))
-        self.setBrush(QBrush(grad))
+        self.update_color()
 
     # -------------------------------
     # TÍTULO
@@ -502,8 +508,15 @@ class StyledNode(QGraphicsRectItem):
         text_option.setAlignment(Qt.AlignCenter)
         self.text.document().setDefaultTextOption(text_option)
 
-        # Encontrar o menor círculo que cabe o texto
-        orig = self._original_rect
+        self._fit_title_rect()
+        self.update_color()
+        self.update()
+
+    def _fit_title_rect(self):
+        """Ajusta o círculo do título ao tamanho atual do texto."""
+        if not self._is_title:
+            return
+        orig = getattr(self, '_original_rect', self.rect())
         size = max(orig.width(), orig.height(), 80)
 
         for _ in range(20):
@@ -527,10 +540,8 @@ class StyledNode(QGraphicsRectItem):
         # Garantir largura do texto conforme tamanho final
         inscribed = size / 1.414
         self.text.setTextWidth(max(20, inscribed - 20))
-
         self._center_text_vertical()
-        self.update_color()
-        self.update()
+        self._update_handle_positions()
 
     def _remove_title_state(self):
         self._is_title = False
@@ -554,6 +565,15 @@ class StyledNode(QGraphicsRectItem):
         self.text.setTextWidth(max(20, self._original_rect.width() - 20))
         self._center_text_vertical()
         self.update_color()
+
+    def refresh_after_font_change(self):
+        """Recalcula o layout do nó após alteração de fonte/formatação."""
+        if self._is_title:
+            self._fit_title_rect()
+        else:
+            self._adjust_rect_to_text()
+            self._center_text_vertical()
+        self.update()
 
     def clone_without_content(self):
         r = self.rect()

@@ -1,7 +1,7 @@
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, 
                                QComboBox, QSpinBox, QPushButton, QGroupBox,
                                QGridLayout, QWidget, QLineEdit, QSlider, QCheckBox,
-                               QDialogButtonBox)
+                               QDialogButtonBox, QRadioButton, QButtonGroup)
 from PySide6.QtGui import QFont, QColor, QTextCharFormat, QFontDatabase
 from PySide6.QtCore import Qt, Signal
 
@@ -40,7 +40,12 @@ class FontStyleDialog(QDialog):
                     initial_family = cf.family()
             except Exception:
                 pass
-        if initial_family in families:
+        # Se a família atual não estiver instalada (ex.: "Segoe UI" no Linux),
+        # mantenha-a selecionada em vez de cair silenciosamente na primeira
+        # fonte da lista (que costuma ser "Andale Mono", sem face negrito).
+        if initial_family:
+            if initial_family not in families:
+                self.font_family_combo.insertItem(0, initial_family)
             self.font_family_combo.setCurrentText(initial_family)
         
         font_family_layout.addWidget(self.font_family_combo)
@@ -110,20 +115,41 @@ class FontStyleDialog(QDialog):
             self.strikethrough_btn.setChecked(False)
             self.overline_btn.setChecked(False)
     
+    def _selected_family(self, need_bold, need_italic):
+        from core.font_utils import resolve_style_family
+        return resolve_style_family(
+            self.font_family_combo.currentText().strip(),
+            need_bold, need_italic)
+
     def get_font(self):
-        font = QFont(self.font_family_combo.currentText())
+        bold = self.bold_btn.isChecked()
+        italic = self.italic_btn.isChecked()
+        family = self._selected_family(bold, italic)
+        font = QFont(family)
         font.setPointSize(self.size_spin.value())
-        font.setBold(self.bold_btn.isChecked())
-        font.setItalic(self.italic_btn.isChecked())
+        font.setBold(bold)
+        font.setItalic(italic)
         font.setUnderline(self.underline_btn.isChecked())
+        font.setStrikeOut(self.strikethrough_btn.isChecked())
+        font.setOverline(self.overline_btn.isChecked())
         return font
     
     def get_format(self):
         fmt = QTextCharFormat()
         font = self.get_font()
         fmt.setFont(font)
-        # Explicitly set weight to be safe
-        fmt.setFontWeight(QFont.Weight.Bold if self.bold_btn.isChecked() else QFont.Weight.Normal)
+        # Definir explicitamente todas as propriedades de formatação para
+        # garantir que sejam aplicadas tanto a nós inteiros quanto a trechos
+        # selecionados.
+        family = font.family()
+        if family:
+            fmt.setFontFamilies([family])
+        fmt.setFontPointSize(float(font.pointSize()))
+        fmt.setFontWeight(
+            QFont.Weight.Bold if self.bold_btn.isChecked()
+            else QFont.Weight.Normal)
+        fmt.setFontItalic(self.italic_btn.isChecked())
+        fmt.setFontUnderline(self.underline_btn.isChecked())
         fmt.setFontStrikeOut(self.strikethrough_btn.isChecked())
         fmt.setFontOverline(self.overline_btn.isChecked())
         return fmt
@@ -366,4 +392,55 @@ class ColorPickerDialog(QDialog):
         result = dialog.exec()
         if result:
             return dialog.get_color(), True
+        return None, False
+
+
+class ConnectionStyleDialog(QDialog):
+    """Janela modal para personalizar todas as linhas de conexão do arquivo."""
+
+    OPTIONS = (
+        ("free", "Retas livres"),
+        ("orthogonal", "Retas, com curvas de 90 graus"),
+        ("curved", "Curvas leves"),
+    )
+
+    def __init__(self, current_style="free", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Personalizar linhas de conexão")
+        self.setMinimumWidth(380)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Escolha o estilo das linhas de conexão do arquivo atual:"))
+
+        self._group = QButtonGroup(self)
+        self._buttons = {}
+        for index, (style, label) in enumerate(self.OPTIONS):
+            radio = QRadioButton(label)
+            self._group.addButton(radio, index)
+            self._buttons[style] = radio
+            layout.addWidget(radio)
+
+        if current_style not in self._buttons:
+            current_style = "free"
+        self._buttons[current_style].setChecked(True)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok |
+            QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def get_style(self):
+        checked = self._group.checkedId()
+        if 0 <= checked < len(self.OPTIONS):
+            return self.OPTIONS[checked][0]
+        return "free"
+
+    @staticmethod
+    def get_style_value(current_style="free", parent=None):
+        dialog = ConnectionStyleDialog(current_style, parent)
+        result = dialog.exec()
+        if result == QDialog.DialogCode.Accepted:
+            return dialog.get_style(), True
         return None, False
