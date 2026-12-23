@@ -2464,40 +2464,56 @@ class AmareloMainWindow(QMainWindow):
         """Conecta (ou desconecta) os objetos selecionados com linhas.
 
         Percorre os objetos selecionados em sequência: cada par vizinho é
-        ligado por uma SmartConnection. Se a conexão já existir entre o par,
-        ela é removida, DESFAZENDO a ligação. Menos de 2 objetos não faz nada.
+        ligado por uma SmartConnection. A operação é booleana: se todos os
+        pares já estiverem conectados, remove todas as conexões do conjunto;
+        caso contrário, conecta todos os pares que ainda faltam. Assim nunca
+        fica um estado misto (alguns conectados e outros não). Menos de 2
+        objetos não faz nada.
         """
-        sel = [i for i in self.scene.selectedItems() if isinstance(i, (StyledNode, MediaItem))]
-        
+        sel = [i for i in self.scene.selectedItems()
+               if isinstance(i, (StyledNode, MediaItem))]
+
         if len(sel) < 2:
             return
-        
-        # Verificar se já existem conexões entre os objetos selecionados
-        connections_to_remove = []
-        
-        for i in range(len(sel) - 1):
-            source = sel[i]
-            target = sel[i + 1]
-            
-            # Procurar por conexão existente entre source e target
+
+        pairs = [(sel[i], sel[i + 1]) for i in range(len(sel) - 1)]
+        existing = []
+        missing = []
+        used_connections = set()
+
+        for source, target in pairs:
             existing_connection = None
             for item in self.scene.items():
-                if isinstance(item, SmartConnection):
-                    if (item.source == source and item.target == target) or \
-                       (item.source == target and item.target == source):
-                        existing_connection = item
-                        break
-            
-            if existing_connection:
-                connections_to_remove.append(existing_connection)
+                if not isinstance(item, SmartConnection):
+                    continue
+                if item in used_connections:
+                    continue
+                if (item.source == source and item.target == target) or \
+                   (item.source == target and item.target == source):
+                    existing_connection = item
+                    break
+            if existing_connection is not None:
+                used_connections.add(existing_connection)
+                existing.append(existing_connection)
             else:
-                # Criar nova conexão
-                connection = SmartConnection(source, target, self.connection_style)
-                self.undo_stack.push(AddItemCommand(self.scene, connection, "Conectar nós", self))
-        
-        # Remover conexões existentes (desconectar)
-        for conn in connections_to_remove:
-            self.undo_stack.push(RemoveItemCommand(self.scene, conn, "Desconectar nós"))
+                missing.append((source, target))
+
+        if not missing:
+            # Todos os pares já estavam conectados: desconecta todos juntos.
+            self.undo_stack.beginMacro("Desconectar objetos")
+            for conn in existing:
+                self.undo_stack.push(
+                    RemoveItemCommand(self.scene, conn, "Desconectar nós"))
+            self.undo_stack.endMacro()
+        else:
+            # Há pelo menos um par sem conexão: conecta todos os que faltam.
+            self.undo_stack.beginMacro("Conectar objetos")
+            for source, target in missing:
+                connection = SmartConnection(
+                    source, target, self.connection_style)
+                self.undo_stack.push(
+                    AddItemCommand(self.scene, connection, "Conectar nós", self))
+            self.undo_stack.endMacro()
 
     # --------------------------------------------------
     # DIÁLOGO CONECTAR (1 OBJETO SELECIONADO)
@@ -4006,7 +4022,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.16</b></p>
+<p><b>Versão 1.6.17</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 

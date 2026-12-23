@@ -21,6 +21,22 @@ class SmartConnection(QGraphicsPathItem):
 
     # Margem mínima entre a linha e os objetos que ela contorna.
     ROUTE_MARGIN = 14.0
+    # Folga mínima entre duas linhas de conexão. Evita que fiquem justapostas
+    # ou sobrepostas, mesmo que apenas em um trecho.
+    LINE_CLEARANCE = 12.0
+    # Ângulo máximo (graus) para considerar dois trechos como paralelos.
+    # Cruzamentos em ângulo maior não são considerados justaposição.
+    PARALLEL_ANGLE_DEG = 20.0
+    # Custo equivalente a uma curva/quina. Favorece trajetos com menos curvas
+    # em vez de apenas o menor comprimento geométrico.
+    BEND_PENALTY = 45.0
+    # Pequeno custo para ancorar fora do centro de cada lado (usado apenas
+    # quando é necessário desviar de outras linhas/objetos).
+    SECONDARY_ANCHOR_PENALTY = 30.0
+    # Folga extra usada para gerar vértices de contorno ao redor de outras
+    # linhas durante a busca de rota.
+    CONNECTION_OFFSET = LINE_CLEARANCE + 5.0
+
     ORTH_RADIUS = 10.0
     CURVE_RADIUS = 26.0
 
@@ -35,6 +51,10 @@ class SmartConnection(QGraphicsPathItem):
         self.setPen(QPen(QColor("#0078d4"), 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         self.setZValue(-1)  # Garante que a linha fique por baixo dos nós
         self.setAcceptHoverEvents(True)
+        # Cache do caminho atual, usado para manter outras conexões afastadas.
+        self._collider_segments = []
+        self._collider_polyline = []
+        self._route_points = []
         self.update_path()
 
     def mouseDoubleClickEvent(self, event):
@@ -57,12 +77,13 @@ class SmartConnection(QGraphicsPathItem):
     # ROTEAMENTO
     # ------------------------------------------------------------------
     def update_path(self, moving_node=None):
-        """Atualiza o trajeto mais curto entre origem e destino.
+        """Atualiza o trajeto entre origem e destino.
 
-        Qualquer estilo escolhido respeita o mesmo princípio: primeiro tenta o
-        menor trajeto possível; se ele cruzar outro objeto, procura o menor
-        desvio (com quantos vértices forem necessários) que não passe por cima
-        nem por baixo de terceiros.
+        Qualquer estilo escolhido respeita o mesmo princípio: procura o
+        trajeto mais simples possível, evitando objetos e também outras
+        linhas de conexão (sem trechos justapostos). Quando é preciso
+        contornar algo, usa tantos vértices quantos forem necessários,
+        mas com preferência por menos curvas.
         """
         if not self.source or not self.target:
             return
@@ -72,11 +93,14 @@ class SmartConnection(QGraphicsPathItem):
         source_rect = self.source.sceneBoundingRect()
         target_rect = self.target.sceneBoundingRect()
 
-        points = self._compute_shortest_route(source_rect, target_rect)
+        connection_segments, _ = self._collect_connection_data(None)
+
+        points = None
         if self.style_mode == self.STYLE_ORTHOGONAL:
-            orth_points = self._compute_orthogonal_route(source_rect, target_rect)
-            if orth_points and len(orth_points) >= 2:
-                points = orth_points
+            points = self._compute_orthogonal_route(source_rect, target_rect)
+
+        if not points or len(points) < 2:
+            points = self._compute_shortest_route(source_rect, target_rect)
 
         if not points or len(points) < 2:
             return
@@ -93,10 +117,14 @@ class SmartConnection(QGraphicsPathItem):
 
         obstacle_rects = self._collect_obstacle_rects(None, 0.0)
         path = self._build_path(
-            points, source_rect, target_rect, obstacle_rects)
+            points, source_rect, target_rect, obstacle_rects,
+            connection_segments)
         self.setPath(path)
+        self._route_points = [QPointF(p) for p in points]
+        self._refresh_collider_cache()
 
-    def _build_path(self, points, source_rect, target_rect, obstacle_rects):
+    def _build_path(self, points, source_rect, target_rect, obstacle_rects,
+                    connection_segments=None):
         if self.style_mode == self.STYLE_FREE:
             path = QPainterPath()
             path.moveTo(points[0])
@@ -108,7 +136,8 @@ class SmartConnection(QGraphicsPathItem):
             for radius in (self.ORTH_RADIUS, 6.0, 3.0, 0.0):
                 path = self._rounded_polyline_path(points, radius)
                 if self._path_is_clear(
-                        path, source_rect, target_rect, obstacle_rects):
+                        path, source_rect, target_rect, obstacle_rects,
+                        connection_segments):
                     return path
             return self._rounded_polyline_path(points, 0.0)
 
@@ -116,12 +145,13 @@ class SmartConnection(QGraphicsPathItem):
         if len(points) == 2:
             return self._gentle_curve_path(
                 points[0], points[1], source_rect, target_rect,
-                obstacle_rects)
+                obstacle_rects, connection_segments)
 
         for radius in (self.CURVE_RADIUS, 20.0, 14.0, 9.0, 5.0, 2.0, 0.0):
             path = self._rounded_polyline_path(points, radius)
             if self._path_is_clear(
-                    path, source_rect, target_rect, obstacle_rects):
+                    path, source_rect, target_rect, obstacle_rects,
+                    connection_segments):
                 return path
         return self._rounded_polyline_path(points, 0.0)
 
@@ -166,7 +196,7 @@ class SmartConnection(QGraphicsPathItem):
         return path
 
     def _gentle_curve_path(self, start, end, source_rect, target_rect,
-                           obstacle_rects):
+                           obstacle_rects, connection_segments=None):
         """Curva suave entre dois pontos, reduzindo a curvatura se preciso."""
         dx = end.x() - start.x()
         dy = end.y() - start.y()
@@ -181,7 +211,6 @@ class SmartConnection(QGraphicsPathItem):
         perp_y = dx / distance
         base_offset = min(distance * 0.14, 32.0)
 
-        best_path = None
         for factor in (1.0, 0.75, 0.5, 0.25, 0.0):
             offset = base_offset * factor
             for sign in (1.0, -1.0):
@@ -196,20 +225,35 @@ class SmartConnection(QGraphicsPathItem):
                 path.moveTo(start)
                 path.cubicTo(c1, c2, end)
                 if self._path_is_clear(
-                        path, source_rect, target_rect, obstacle_rects):
+                        path, source_rect, target_rect, obstacle_rects,
+                        connection_segments):
                     return path
-            if best_path is None and factor == 0.0:
-                break
 
         path = QPainterPath()
         path.moveTo(start)
         path.lineTo(end)
         return path
 
-    def _path_is_clear(self, path, source_rect, target_rect, obstacle_rects):
-        """Amostra o caminho para garantir que não cruza objetos terceiros."""
+    def _path_is_clear(self, path, source_rect, target_rect, obstacle_rects,
+                       connection_segments=None):
+        """Amostra o caminho para garantir que não cruza objetos/linhas."""
         length = path.length()
-        samples = max(10, min(400, int(length / 5.0) + 1))
+        samples = max(10, min(500, int(length / 4.0) + 1))
+        connection_segments = connection_segments or ()
+        if connection_segments:
+            margin = self.LINE_CLEARANCE + 2.0
+            path_bounds = path.boundingRect().adjusted(
+                -margin, -margin, margin, margin)
+            relevant = []
+            for q1, q2 in connection_segments:
+                if (max(q1.x(), q2.x()) < path_bounds.left() or
+                        min(q1.x(), q2.x()) > path_bounds.right() or
+                        max(q1.y(), q2.y()) < path_bounds.top() or
+                        min(q1.y(), q2.y()) > path_bounds.bottom()):
+                    continue
+                relevant.append((q1, q2))
+            connection_segments = relevant
+        previous = None
         for i in range(samples + 1):
             t = i / samples
             pt = path.pointAtPercent(t)
@@ -221,7 +265,101 @@ class SmartConnection(QGraphicsPathItem):
                 r = rect.adjusted(-1.0, -1.0, 1.0, 1.0)
                 if self._point_in_rect_interior(pt, r):
                     return False
+            if connection_segments and previous is not None:
+                for q1, q2 in connection_segments:
+                    if self._segments_conflict(
+                            previous, pt, q1, q2, self.LINE_CLEARANCE):
+                        return False
+            previous = pt
         return True
+
+    # ------------------------------------------------------------------
+    # GEOMETRIA / COLISÃO
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _point_segment_distance(point, a, b):
+        dx = b.x() - a.x()
+        dy = b.y() - a.y()
+        l2 = dx * dx + dy * dy
+        if l2 < 1e-12:
+            return math.hypot(point.x() - a.x(), point.y() - a.y())
+        t = ((point.x() - a.x()) * dx + (point.y() - a.y()) * dy) / l2
+        t = max(0.0, min(1.0, t))
+        proj = QPointF(a.x() + t * dx, a.y() + t * dy)
+        return math.hypot(point.x() - proj.x(), point.y() - proj.y())
+
+    @staticmethod
+    def _segments_intersect(a, b, c, d):
+        def cross(o, p, q):
+            return ((p.x() - o.x()) * (q.y() - o.y()) -
+                    (p.y() - o.y()) * (q.x() - o.x()))
+
+        eps = 1e-9
+        o1 = cross(a, b, c)
+        o2 = cross(a, b, d)
+        o3 = cross(c, d, a)
+        o4 = cross(c, d, b)
+        if ((o1 > eps and o2 < -eps) or (o1 < -eps and o2 > eps)):
+            if ((o3 > eps and o4 < -eps) or (o3 < -eps and o4 > eps)):
+                return True
+        # Casos colineares / toque na ponta.
+        for p, q, r in ((a, b, c), (a, b, d), (c, d, a), (c, d, b)):
+            if abs((q.x() - p.x()) * (r.y() - p.y()) -
+                   (q.y() - p.y()) * (r.x() - p.x())) <= eps:
+                if (min(p.x(), q.x()) - eps <= r.x() <= max(p.x(), q.x()) + eps and
+                        min(p.y(), q.y()) - eps <= r.y() <= max(p.y(), q.y()) + eps):
+                    return True
+        return False
+
+    @classmethod
+    def _segments_distance(cls, a, b, c, d):
+        if cls._segments_intersect(a, b, c, d):
+            return 0.0
+        return min(
+            cls._point_segment_distance(a, c, d),
+            cls._point_segment_distance(b, c, d),
+            cls._point_segment_distance(c, a, b),
+            cls._point_segment_distance(d, a, b),
+        )
+
+    @classmethod
+    def _segments_conflict(cls, p1, p2, q1, q2, clearance):
+        """True se os trechos são justapostos/paralelos e próximos demais.
+
+        Cruzamentos em ângulo significativo não são considerados
+        justaposição; apenas trechos quase paralelos (inclusive sobrepostos).
+        """
+        v1x = p2.x() - p1.x()
+        v1y = p2.y() - p1.y()
+        v2x = q2.x() - q1.x()
+        v2y = q2.y() - q1.y()
+        l1 = math.hypot(v1x, v1y)
+        l2 = math.hypot(v2x, v2y)
+        if l1 < 1e-9 or l2 < 1e-9:
+            return False
+
+        # Duas linhas não devem partir/chegar exatamente no mesmo ponto de
+        # encosto: mesmo divergindo depois, ficariam sobrepostas na origem.
+        if (min(math.hypot(p1.x() - q1.x(), p1.y() - q1.y()),
+                math.hypot(p1.x() - q2.x(), p1.y() - q2.y()),
+                math.hypot(p2.x() - q1.x(), p2.y() - q1.y()),
+                math.hypot(p2.x() - q2.x(), p2.y() - q2.y())) < 1e-6):
+            return True
+
+        # Rejeição rápida por caixa delimitadora.
+        if (min(p1.x(), p2.x()) - max(q1.x(), q2.x()) >= clearance or
+                min(q1.x(), q2.x()) - max(p1.x(), p2.x()) >= clearance or
+                min(p1.y(), p2.y()) - max(q1.y(), q2.y()) >= clearance or
+                min(q1.y(), q2.y()) - max(p1.y(), p2.y()) >= clearance):
+            return False
+
+        dot = abs(v1x * v2x + v1y * v2y) / (l1 * l2)
+        dot = max(-1.0, min(1.0, dot))
+        angle_deg = math.degrees(math.acos(dot))
+        if angle_deg > cls.PARALLEL_ANGLE_DEG:
+            return False
+
+        return cls._segments_distance(p1, p2, q1, q2) < clearance
 
     @staticmethod
     def _side_center_anchors(rect):
@@ -234,6 +372,27 @@ class SmartConnection(QGraphicsPathItem):
             QPointF(cx, rect.bottom()),
             QPointF(cx, rect.top()),
         ]
+
+    @classmethod
+    def _anchor_candidates(cls, rect):
+        """Âncoras principais + âncoras extras para desafogar conexões."""
+        primary = cls._side_center_anchors(rect)
+        candidates = [(point, 0.0) for point in primary]
+        extra = []
+        for frac in (1.0 / 3.0, 2.0 / 3.0):
+            y = rect.top() + rect.height() * frac
+            extra.append(QPointF(rect.right(), y))
+            extra.append(QPointF(rect.left(), y))
+        for frac in (1.0 / 3.0, 2.0 / 3.0):
+            x = rect.left() + rect.width() * frac
+            extra.append(QPointF(x, rect.bottom()))
+            extra.append(QPointF(x, rect.top()))
+        for point in extra:
+            if any(abs(point.x() - p.x()) < 1e-6 and
+                   abs(point.y() - p.y()) < 1e-6 for p in primary):
+                continue
+            candidates.append((point, cls.SECONDARY_ANCHOR_PENALTY))
+        return candidates
 
     @staticmethod
     def _anchor_exits_outward(anchor, other, rect):
@@ -283,8 +442,9 @@ class SmartConnection(QGraphicsPathItem):
         return (rect.left() < point.x() < rect.right() and
                 rect.top() < point.y() < rect.bottom())
 
-    def _segment_clear(self, p1, p2, source_rect, target_rect, obstacles):
-        """Verifica se o segmento não cruza nenhum objeto (nem origem/destino)."""
+    def _segment_clear(self, p1, p2, source_rect, target_rect, obstacles,
+                       connection_segments=None):
+        """Verifica se o segmento não cruza objetos/linhas próximas."""
         if abs(p2.x() - p1.x()) < 1e-9 and abs(p2.y() - p1.y()) < 1e-9:
             return False
 
@@ -303,6 +463,12 @@ class SmartConnection(QGraphicsPathItem):
         for rect in (source_rect, target_rect):
             if self._segment_intersects_rect_interior(p1, p2, rect):
                 return False
+
+        if connection_segments:
+            for q1, q2 in connection_segments:
+                if self._segments_conflict(
+                        p1, p2, q1, q2, self.LINE_CLEARANCE):
+                    return False
         return True
 
     def _collect_obstacle_rects(self, bounds, margin):
@@ -331,59 +497,236 @@ class SmartConnection(QGraphicsPathItem):
                 obstacles.append(rect)
         return obstacles
 
+    # ------------------------------------------------------------------
+    # CACHE DAS OUTRAS CONEXÕES
+    # ------------------------------------------------------------------
+    def _refresh_collider_cache(self):
+        path = self.path()
+        if path.isEmpty():
+            self._collider_segments = []
+            self._collider_polyline = []
+            return
+        length = path.length()
+        if length < 1e-6:
+            self._collider_segments = []
+            self._collider_polyline = []
+            return
+
+        samples = max(2, min(400, int(length / 4.0) + 1))
+        points = [path.pointAtPercent(i / samples) for i in range(samples + 1)]
+        simplified = self._simplify_rdp(points, 1.0)
+        segments = []
+        for a, b in zip(simplified, simplified[1:]):
+            if math.hypot(b.x() - a.x(), b.y() - a.y()) > 1e-7:
+                segments.append((a, b))
+        self._collider_segments = segments
+        self._collider_polyline = simplified
+
+    @staticmethod
+    def _simplify_rdp(points, epsilon):
+        """Simplificação Ramer-Douglas-Peucker para gerar contornos leves."""
+        if len(points) <= 2:
+            return list(points)
+        keep = [False] * len(points)
+        keep[0] = keep[-1] = True
+        stack = [(0, len(points) - 1)]
+        while stack:
+            start, end = stack.pop()
+            if end <= start + 1:
+                continue
+            a = points[start]
+            b = points[end]
+            max_dist = -1.0
+            max_index = -1
+            for i in range(start + 1, end):
+                dist = SmartConnection._point_segment_distance(
+                    points[i], a, b)
+                if dist > max_dist:
+                    max_dist = dist
+                    max_index = i
+            if max_dist > epsilon and max_index >= 0:
+                keep[max_index] = True
+                stack.append((start, max_index))
+                stack.append((max_index, end))
+        return [p for p, flag in zip(points, keep) if flag]
+
+    def _collect_connection_data(self, bounds):
+        """Retorna (segmentos, polilinhas) das outras conexões da cena."""
+        segments = []
+        polylines = []
+        if not self.source or not self.source.scene():
+            return segments, polylines
+
+        scene = self.source.scene()
+        padding = (self.LINE_CLEARANCE + self.CONNECTION_OFFSET + 4.0)
+        for item in scene.items():
+            if item is self or not isinstance(item, SmartConnection):
+                continue
+            if not item.isVisible():
+                continue
+            if bounds is not None:
+                # QRectF de um segmento perfeitamente horizontal/vertical tem
+                # altura/largura zero e é considerado vazio por intersects();
+                # por isso a pequena folga garante uma caixa não vazia.
+                bbox = item.path().boundingRect().adjusted(
+                    -0.5, -0.5, 0.5, 0.5)
+                if not bbox.intersects(bounds.adjusted(
+                        -padding, -padding, padding, padding)):
+                    continue
+            item_segments = getattr(item, "_collider_segments", None)
+            if item_segments is None or (
+                    not item_segments and not item.path().isEmpty()):
+                item._refresh_collider_cache()
+                item_segments = item._collider_segments
+            if not item_segments:
+                continue
+            segments.extend(item_segments)
+            poly = getattr(item, "_collider_polyline", None) or []
+            if len(poly) >= 2:
+                polylines.append(poly)
+        return segments, polylines
+
+    def _connection_barrier_points(self, polylines):
+        """Gera vértices de desvio ao redor das outras linhas."""
+        points = []
+        offset = self.CONNECTION_OFFSET
+        for poly in polylines:
+            if len(poly) < 2:
+                continue
+            for a, b in zip(poly, poly[1:]):
+                dx = b.x() - a.x()
+                dy = b.y() - a.y()
+                length = math.hypot(dx, dy)
+                if length < 1e-6:
+                    continue
+                ux = dx / length
+                uy = dy / length
+                nx = -uy
+                ny = ux
+                for p in (a, b):
+                    points.append(QPointF(p.x() + nx * offset,
+                                          p.y() + ny * offset))
+                    points.append(QPointF(p.x() - nx * offset,
+                                          p.y() - ny * offset))
+                # Pontas além dos extremos ajudam a contornar a linha.
+                points.append(QPointF(a.x() - ux * offset,
+                                      a.y() - uy * offset))
+                points.append(QPointF(b.x() + ux * offset,
+                                      b.y() + uy * offset))
+
+        unique = []
+        seen = set()
+        for point in points:
+            key = (round(point.x(), 2), round(point.y(), 2))
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(point)
+        return unique
+
+    # ------------------------------------------------------------------
+    # MENOR CAMINHO COM VISIBILIDADE
+    # ------------------------------------------------------------------
     def _compute_shortest_route(self, source_rect, target_rect):
-        """Retorna a lista de pontos do caminho poligonal mais curto."""
+        """Retorna a lista de pontos do caminho mais simples possível."""
         margin = self.ROUTE_MARGIN
-        source_anchors = self._side_center_anchors(source_rect)
-        target_anchors = self._side_center_anchors(target_rect)
+        primary_s = self._side_center_anchors(source_rect)
+        primary_t = self._side_center_anchors(target_rect)
+        src_candidates = self._anchor_candidates(source_rect)
+        tgt_candidates = self._anchor_candidates(target_rect)
+        src_all = [p for p, _ in src_candidates]
+        tgt_all = [p for p, _ in tgt_candidates]
+        src_penalties = [pen for _, pen in src_candidates]
+        tgt_penalties = [pen for _, pen in tgt_candidates]
+
         base_bounds = source_rect.united(target_rect)
+        query_bounds = base_bounds.adjusted(
+            -(margin + self.CONNECTION_OFFSET),
+            -(margin + self.CONNECTION_OFFSET),
+            margin + self.CONNECTION_OFFSET,
+            margin + self.CONNECTION_OFFSET)
 
-        # 1) Caminho direto: escolhe o par de âncoras com a menor distância
-        #    que não cruze nenhum outro objeto.
-        query_bounds = base_bounds.adjusted(-margin, -margin, margin, margin)
+        # 1a) Caminho direto usando as âncoras padrão (centro dos lados).
         obstacles = self._collect_obstacle_rects(query_bounds, margin)
-
+        conn_segs, _ = self._collect_connection_data(query_bounds)
         best = None
-        for start in source_anchors:
-            for end in target_anchors:
+        for start in primary_s:
+            for end in primary_t:
                 if not self._anchor_exits_outward(start, end, source_rect):
                     continue
                 if not self._anchor_exits_outward(end, start, target_rect):
                     continue
                 if not self._segment_clear(
-                        start, end, source_rect, target_rect, obstacles):
+                        start, end, source_rect, target_rect, obstacles,
+                        conn_segs):
                     continue
                 distance = math.hypot(end.x() - start.x(), end.y() - start.y())
                 if best is None or distance < best[0] - 1e-6:
                     best = (distance, start, end)
-
         if best is not None:
             return [best[1], best[2]]
 
-        # 2) Sem caminho direto: menor poligonal que contorna os obstáculos.
+        # 1b) Caminho direto usando também âncoras extras.
+        best = None
+        for start, s_pen in src_candidates:
+            for end, t_pen in tgt_candidates:
+                if not self._anchor_exits_outward(start, end, source_rect):
+                    continue
+                if not self._anchor_exits_outward(end, start, target_rect):
+                    continue
+                if not self._segment_clear(
+                        start, end, source_rect, target_rect, obstacles,
+                        conn_segs):
+                    continue
+                distance = math.hypot(end.x() - start.x(), end.y() - start.y())
+                cost = distance + s_pen + t_pen
+                if best is None or cost < best[0] - 1e-6:
+                    best = (cost, start, end)
+        if best is not None:
+            return [best[1], best[2]]
+
+        # 2) Caminho com desvios: grafo de visibilidade com cantos dos
+        #    objetos, contornos das outras linhas e âncoras.
         for extra in (120.0, 400.0):
             bounds = base_bounds.adjusted(
                 -(margin + extra), -(margin + extra),
                 margin + extra, margin + extra)
             obstacles = self._collect_obstacle_rects(bounds, margin)
+            conn_segs, conn_polys = self._collect_connection_data(bounds)
+            barriers = self._connection_barrier_points(conn_polys)
             route = self._shortest_visibility_path(
                 source_rect, target_rect,
-                source_anchors, target_anchors, obstacles)
+                src_all, tgt_all, obstacles,
+                conn_segs, barriers,
+                src_penalties, tgt_penalties)
             if route:
                 return route
 
         obstacles = self._collect_obstacle_rects(None, margin)
+        conn_segs, conn_polys = self._collect_connection_data(None)
+        barriers = self._connection_barrier_points(conn_polys)
         route = self._shortest_visibility_path(
             source_rect, target_rect,
-            source_anchors, target_anchors, obstacles)
+            src_all, tgt_all, obstacles,
+            conn_segs, barriers,
+            src_penalties, tgt_penalties)
         if route:
             return route
 
-        # 3) Fallback: menor segmento direto entre as bordas (caso extremo
-        #    de objetos sobrepostos, em que nenhum trajeto livre existe).
+        # 3) Último recurso: desviar apenas dos objetos (caso extremo em que
+        #    não existe trajeto livre em relação às outras linhas).
+        route = self._shortest_visibility_path(
+            source_rect, target_rect,
+            src_all, tgt_all, obstacles,
+            None, None,
+            src_penalties, tgt_penalties)
+        if route:
+            return route
+
+        # 4) Fallback: menor segmento direto entre as bordas.
         best_any = None
-        for start in source_anchors:
-            for end in target_anchors:
+        for start in primary_s:
+            for end in primary_t:
                 distance = math.hypot(end.x() - start.x(), end.y() - start.y())
                 if best_any is None or distance < best_any[0]:
                     best_any = (distance, start, end)
@@ -392,17 +735,39 @@ class SmartConnection(QGraphicsPathItem):
         return None
 
     def _shortest_visibility_path(self, source_rect, target_rect,
-                                  source_anchors, target_anchors, obstacles):
-        """Menor caminho poligonal usando grafo de visibilidade."""
+                                  source_anchors, target_anchors, obstacles,
+                                  connection_segments=None,
+                                  barrier_points=None,
+                                  source_penalties=None,
+                                  target_penalties=None):
+        """Menor caminho poligonal usando grafo de visibilidade com curvas
+        penalizadas (para evitar curvas desnecessárias)."""
         vertices = []
         kinds = []
+        penalties = []
+        seen = set()
 
-        for point in source_anchors:
-            vertices.append((point.x(), point.y()))
-            kinds.append('s')
-        for point in target_anchors:
-            vertices.append((point.x(), point.y()))
-            kinds.append('t')
+        if source_penalties is None:
+            source_penalties = [0.0] * len(source_anchors)
+        if target_penalties is None:
+            target_penalties = [0.0] * len(target_anchors)
+
+        def add_vertex(x, y, kind, penalty=0.0, dedup=False):
+            if dedup:
+                key = (round(x, 4), round(y, 4))
+                if key in seen:
+                    return
+                seen.add(key)
+            vertices.append((x, y))
+            kinds.append(kind)
+            penalties.append(penalty)
+
+        for point, penalty in zip(source_anchors, source_penalties):
+            add_vertex(point.x(), point.y(), 's', penalty)
+            seen.add((round(point.x(), 4), round(point.y(), 4)))
+        for point, penalty in zip(target_anchors, target_penalties):
+            add_vertex(point.x(), point.y(), 't', penalty)
+            seen.add((round(point.x(), 4), round(point.y(), 4)))
 
         for rect in obstacles:
             for corner in (
@@ -418,8 +783,16 @@ class SmartConnection(QGraphicsPathItem):
                 if (self._point_in_rect_interior(point, source_rect) or
                         self._point_in_rect_interior(point, target_rect)):
                     continue
-                vertices.append(corner)
-                kinds.append('o')
+                add_vertex(corner[0], corner[1], 'o', 0.0, dedup=True)
+
+        for point in barrier_points or ():
+            if any(self._point_in_rect_interior(point, other)
+                   for other in obstacles):
+                continue
+            if (self._point_in_rect_interior(point, source_rect) or
+                    self._point_in_rect_interior(point, target_rect)):
+                continue
+            add_vertex(point.x(), point.y(), 'b', 0.0, dedup=True)
 
         n = len(vertices)
         if n < 2:
@@ -427,6 +800,10 @@ class SmartConnection(QGraphicsPathItem):
 
         def point(index):
             return QPointF(vertices[index][0], vertices[index][1])
+
+        def direction_bucket(p1, p2):
+            angle = math.atan2(p2.y() - p1.y(), p2.x() - p1.x())
+            return int(round(angle / (math.pi / 8.0))) % 16
 
         adjacency = [[] for _ in range(n)]
         for i in range(n):
@@ -449,44 +826,70 @@ class SmartConnection(QGraphicsPathItem):
                 if kinds[j] == 't' and not self._anchor_exits_outward(
                         p2, p1, target_rect):
                     continue
-                if not self._segment_clear(p1, p2, source_rect,
-                                           target_rect, obstacles):
+                if not self._segment_clear(
+                        p1, p2, source_rect, target_rect, obstacles,
+                        connection_segments):
                     continue
                 weight = math.hypot(p2.x() - p1.x(), p2.y() - p1.y()) + 0.001
-                adjacency[i].append((j, weight))
-                adjacency[j].append((i, weight))
+                dir_ij = direction_bucket(p1, p2)
+                dir_ji = (dir_ij + 8) % 16
+                adjacency[i].append((j, weight, dir_ij))
+                adjacency[j].append((i, weight, dir_ji))
 
-        dist = [math.inf] * n
-        prev = [None] * n
+        target_points = [point(i) for i, kind in enumerate(kinds) if kind == 't']
+
+        def heuristic(index):
+            x, y = vertices[index]
+            best = math.inf
+            for target in target_points:
+                d = math.hypot(target.x() - x, target.y() - y)
+                if d < best:
+                    best = d
+            return best
+
+        # Estado: (vértice, direção de chegada 0..15 ou 16 = inicial).
+        dist = [[math.inf] * 17 for _ in range(n)]
+        previous = {}
         heap = []
+        counter = 0
         for i, kind in enumerate(kinds):
-            if kind == 's':
-                dist[i] = 0.0
-                heapq.heappush(heap, (0.0, i))
+            if kind != 's':
+                continue
+            initial_cost = penalties[i]
+            dist[i][16] = initial_cost
+            f = initial_cost + heuristic(i)
+            heapq.heappush(heap, (f, counter, i, 16))
+            counter += 1
 
         goal = None
         while heap:
-            current_dist, current = heapq.heappop(heap)
-            if current_dist > dist[current] + 1e-9:
+            f, _, u, incoming = heapq.heappop(heap)
+            g = dist[u][incoming]
+            if f > g + heuristic(u) + 1e-6:
                 continue
-            if kinds[current] == 't':
-                goal = current
+            if kinds[u] == 't':
+                goal = (u, incoming)
                 break
-            for neighbor, weight in adjacency[current]:
-                candidate = current_dist + weight
-                if candidate < dist[neighbor] - 1e-9:
-                    dist[neighbor] = candidate
-                    prev[neighbor] = current
-                    heapq.heappush(heap, (candidate, neighbor))
+            for v, weight, dir_uv in adjacency[u]:
+                bend = self.BEND_PENALTY if (
+                    incoming != 16 and dir_uv != incoming) else 0.0
+                extra = penalties[v] if kinds[v] == 't' else 0.0
+                candidate = g + weight + bend + extra
+                if candidate < dist[v][dir_uv] - 1e-9:
+                    dist[v][dir_uv] = candidate
+                    previous[(v, dir_uv)] = (u, incoming)
+                    f_new = candidate + heuristic(v)
+                    heapq.heappush(heap, (f_new, counter, v, dir_uv))
+                    counter += 1
 
         if goal is None:
             return None
 
         indices = []
-        current = goal
-        while current is not None:
-            indices.append(current)
-            current = prev[current]
+        state = goal
+        while state is not None:
+            indices.append(state[0])
+            state = previous.get(state)
         indices.reverse()
         points = [point(i) for i in indices]
         return self._simplify_polyline(points)
@@ -521,165 +924,197 @@ class SmartConnection(QGraphicsPathItem):
     # ROTEAMENTO ORTOGONAL (RETAS COM CURVAS DE 90 GRAUS)
     # ------------------------------------------------------------------
     def _compute_orthogonal_route(self, source_rect, target_rect):
-        """Menor caminho ortogonal (somente horizontal/vertical) livre.
-
-        Usa uma grade de Hanan (coordenadas das bordas dos obstáculos e das
-        âncoras) com busca A*. As arestas são geradas sob demanda entre
-        coordenadas vizinhas válidas, mantendo o custo próximo de uma
-        visibilidade ortogonal.
-        """
+        """Menor caminho ortogonal livre, com preferência por menos curvas."""
         margin = self.ROUTE_MARGIN
-        source_anchors = self._side_center_anchors(source_rect)
-        target_anchors = self._side_center_anchors(target_rect)
-        obstacles = self._collect_obstacle_rects(None, margin)
+        src_candidates = self._anchor_candidates(source_rect)
+        tgt_candidates = self._anchor_candidates(target_rect)
+        base_bounds = source_rect.united(target_rect)
 
-        def rnd(v):
-            return round(float(v), 6)
+        def attempt(obstacles, conn_segs, barrier_points):
+            def rnd(v):
+                return round(float(v), 6)
 
-        xs = set()
-        ys = set()
-        for rect in obstacles:
-            xs.add(rnd(rect.left()))
-            xs.add(rnd(rect.right()))
-            ys.add(rnd(rect.top()))
-            ys.add(rnd(rect.bottom()))
-        for p in source_anchors + target_anchors:
-            xs.add(rnd(p.x()))
-            ys.add(rnd(p.y()))
-
-        xs = sorted(xs)
-        ys = sorted(ys)
-        if not xs or not ys:
-            return None
-
-        x_idx = {v: i for i, v in enumerate(xs)}
-        y_idx = {v: i for i, v in enumerate(ys)}
-
-        start_nodes = []
-        for p in source_anchors:
-            key = (x_idx[rnd(p.x())], y_idx[rnd(p.y())])
-            if key not in start_nodes:
-                start_nodes.append(key)
-        goal_nodes = set()
-        for p in target_anchors:
-            goal_nodes.add((x_idx[rnd(p.x())], y_idx[rnd(p.y())]))
-
-        anchor_points = set()
-        for p in source_anchors + target_anchors:
-            anchor_points.add((rnd(p.x()), rnd(p.y())))
-
-        validity_cache = {}
-
-        def point_valid(xi, yi):
-            key = (xi, yi)
-            cached = validity_cache.get(key)
-            if cached is not None:
-                return cached
-            x = xs[xi]
-            y = ys[yi]
-            if (x, y) in anchor_points:
-                validity_cache[key] = True
-                return True
-            ok = True
+            xs = set()
+            ys = set()
             for rect in obstacles:
-                if (rect.left() + 1e-6 < x < rect.right() - 1e-6 and
-                        rect.top() + 1e-6 < y < rect.bottom() - 1e-6):
-                    ok = False
-                    break
-            if ok:
-                for rect in (source_rect, target_rect):
-                    if (rect.left() - 1e-6 <= x <= rect.right() + 1e-6 and
-                            rect.top() - 1e-6 <= y <= rect.bottom() + 1e-6):
+                xs.add(rnd(rect.left()))
+                xs.add(rnd(rect.right()))
+                ys.add(rnd(rect.top()))
+                ys.add(rnd(rect.bottom()))
+            for p, _ in src_candidates:
+                xs.add(rnd(p.x()))
+                ys.add(rnd(p.y()))
+            for p, _ in tgt_candidates:
+                xs.add(rnd(p.x()))
+                ys.add(rnd(p.y()))
+            for p in barrier_points:
+                xs.add(rnd(p.x()))
+                ys.add(rnd(p.y()))
+
+            xs = sorted(xs)
+            ys = sorted(ys)
+            if not xs or not ys:
+                return None
+
+            x_idx = {v: i for i, v in enumerate(xs)}
+            y_idx = {v: i for i, v in enumerate(ys)}
+
+            anchor_points = set()
+            start_pen = {}
+            for p, pen in src_candidates:
+                key = (rnd(p.x()), rnd(p.y()))
+                anchor_points.add(key)
+                if key not in start_pen or pen < start_pen[key]:
+                    start_pen[key] = pen
+            goal_pen = {}
+            for p, pen in tgt_candidates:
+                key = (rnd(p.x()), rnd(p.y()))
+                anchor_points.add(key)
+                if key not in goal_pen or pen < goal_pen[key]:
+                    goal_pen[key] = pen
+
+            target_coords = [(rnd(p.x()), rnd(p.y()))
+                             for p, _ in tgt_candidates]
+            validity_cache = {}
+
+            def point_valid(xi, yi):
+                key = (xi, yi)
+                cached = validity_cache.get(key)
+                if cached is not None:
+                    return cached
+                x = xs[xi]
+                y = ys[yi]
+                coord_key = (rnd(x), rnd(y))
+                if coord_key in anchor_points:
+                    validity_cache[key] = True
+                    return True
+                ok = True
+                for rect in obstacles:
+                    if (rect.left() + 1e-6 < x < rect.right() - 1e-6 and
+                            rect.top() + 1e-6 < y < rect.bottom() - 1e-6):
                         ok = False
                         break
-            validity_cache[key] = ok
-            return ok
+                if ok:
+                    for rect in (source_rect, target_rect):
+                        if (rect.left() - 1e-6 <= x <= rect.right() + 1e-6 and
+                                rect.top() - 1e-6 <= y <= rect.bottom() + 1e-6):
+                            ok = False
+                            break
+                validity_cache[key] = ok
+                return ok
 
-        def neighbors(xi, yi):
-            x = xs[xi]
-            y = ys[yi]
-            result = []
-            # Horizontal (esquerda/direita): para na primeira coordenada
-            # inválida, pois a partir dela o segmento entraria no obstáculo.
-            for step in (-1, 1):
-                j = xi + step
-                while 0 <= j < len(xs):
-                    if not point_valid(j, yi):
-                        break
-                    p2 = QPointF(xs[j], y)
-                    if self._segment_clear(
-                            QPointF(x, y), p2, source_rect, target_rect,
-                            obstacles):
-                        result.append(((j, yi), abs(xs[j] - x)))
+            def heuristic(xi, yi):
+                x = xs[xi]
+                y = ys[yi]
+                best = math.inf
+                for tx, ty in target_coords:
+                    d = abs(tx - x) + abs(ty - y)
+                    if d < best:
+                        best = d
+                return best
+
+            # Estado: (xi, yi, direção 0=direita, 1=esquerda, 2=baixo,
+            # 3=cima, 4=inicial).
+            g_score = {}
+            came_from = {}
+            heap = []
+            counter = 0
+            for key, pen in start_pen.items():
+                xi = x_idx[key[0]]
+                yi = y_idx[key[1]]
+                state = (xi, yi, 4)
+                g_score[state] = pen
+                heapq.heappush(
+                    heap, (pen + heuristic(xi, yi), counter, state))
+                counter += 1
+
+            goal = None
+            while heap:
+                f, _, state = heapq.heappop(heap)
+                current_g = g_score.get(state)
+                if current_g is None:
+                    continue
+                if f > current_g + heuristic(state[0], state[1]) + 1e-6:
+                    continue
+                xi, yi, incoming = state
+                cur_key = (rnd(xs[xi]), rnd(ys[yi]))
+                if incoming != 4 and cur_key in goal_pen:
+                    goal = state
                     break
-            # Vertical (cima/baixo)
-            for step in (-1, 1):
-                j = yi + step
-                while 0 <= j < len(ys):
-                    if not point_valid(xi, j):
-                        break
-                    p2 = QPointF(x, ys[j])
-                    if self._segment_clear(
-                            QPointF(x, y), p2, source_rect, target_rect,
-                            obstacles):
-                        result.append(((xi, j), abs(ys[j] - y)))
-                    break
-            return result
 
-        def heuristic(xi, yi):
-            x = xs[xi]
-            y = ys[yi]
-            best = math.inf
-            for p in target_anchors:
-                d = abs(p.x() - x) + abs(p.y() - y)
-                if d < best:
-                    best = d
-            return best
+                cur_pt = QPointF(xs[xi], ys[yi])
+                current_is_start = incoming == 4 and cur_key in start_pen
 
-        counter = 0
-        heap = []
-        g_score = {}
-        came_from = {}
-        for node in start_nodes:
-            g_score[node] = 0.0
-            f = heuristic(node[0], node[1])
-            heapq.heappush(heap, (f, counter, node))
-            counter += 1
+                # Movimentos possíveis: apenas coordenadas vizinhas da grade.
+                moves = []
+                for step in (-1, 1):
+                    nj = xi + step
+                    if 0 <= nj < len(xs):
+                        moves.append((nj, yi, 0 if step > 0 else 1,
+                                      abs(xs[nj] - xs[xi])))
+                for step in (-1, 1):
+                    nj = yi + step
+                    if 0 <= nj < len(ys):
+                        moves.append((xi, nj, 2 if step > 0 else 3,
+                                      abs(ys[nj] - ys[yi])))
 
-        goal = None
-        while heap:
-            current_f, _, current = heapq.heappop(heap)
-            current_g = g_score.get(current)
-            if current_g is None:
-                continue
-            if current_f > current_g + heuristic(current[0], current[1]) + 1e-9:
-                continue
-            if current in goal_nodes:
-                goal = current
-                break
-            x, y = current
-            for neighbor, weight in neighbors(x, y):
-                tentative = current_g + weight
-                if tentative < g_score.get(neighbor, math.inf) - 1e-9:
-                    g_score[neighbor] = tentative
-                    came_from[neighbor] = current
-                    f = tentative + heuristic(neighbor[0], neighbor[1])
-                    heapq.heappush(heap, (f, counter, neighbor))
-                    counter += 1
+                for nxi, nyi, new_dir, dist_step in moves:
+                    if not point_valid(nxi, nyi):
+                        continue
+                    nxt_pt = QPointF(xs[nxi], ys[nyi])
+                    nxt_key = (rnd(xs[nxi]), rnd(ys[nyi]))
+                    if current_is_start and not self._anchor_exits_outward(
+                            cur_pt, nxt_pt, source_rect):
+                        continue
+                    if nxt_key in goal_pen:
+                        if not self._anchor_exits_outward(
+                                nxt_pt, cur_pt, target_rect):
+                            continue
+                    elif nxt_key in start_pen:
+                        continue
+                    if not self._segment_clear(
+                            cur_pt, nxt_pt, source_rect, target_rect,
+                            obstacles, conn_segs):
+                        continue
 
-        if goal is None:
-            return None
+                    bend = self.BEND_PENALTY if (
+                        incoming != 4 and new_dir != incoming) else 0.0
+                    extra = goal_pen[nxt_key] if nxt_key in goal_pen else 0.0
+                    tentative = current_g + dist_step + bend + extra
+                    next_state = (nxi, nyi, new_dir)
+                    if tentative < g_score.get(next_state, math.inf) - 1e-9:
+                        g_score[next_state] = tentative
+                        came_from[next_state] = state
+                        f_new = tentative + heuristic(nxi, nyi)
+                        heapq.heappush(heap, (f_new, counter, next_state))
+                        counter += 1
 
-        coords = []
-        current = goal
-        while current is not None:
-            coords.append(current)
-            current = came_from.get(current)
-        coords.reverse()
-        points = [QPointF(xs[xi], ys[yi]) for xi, yi in coords]
-        simplified = self._simplify_polyline(points)
-        # A simplificação colinear mantém o formato ortogonal.
-        return simplified
+            if goal is None:
+                return None
+
+            coords = []
+            state = goal
+            while state is not None:
+                xi, yi, _ = state
+                coords.append(QPointF(xs[xi], ys[yi]))
+                state = came_from.get(state)
+            coords.reverse()
+            return self._simplify_polyline(coords)
+
+        for extra in (60.0, 180.0, 500.0, None):
+            if extra is None:
+                bounds = None
+            else:
+                bounds = base_bounds.adjusted(
+                    -(margin + extra), -(margin + extra),
+                    margin + extra, margin + extra)
+            obstacles = self._collect_obstacle_rects(bounds, margin)
+            conn_segs, conn_polys = self._collect_connection_data(bounds)
+            barrier_points = self._connection_barrier_points(conn_polys)
+            route = attempt(obstacles, conn_segs, barrier_points)
+            if route:
+                return route
+        return None
 
     def _is_valid_point(self, point):
         """Verifica se um ponto tem coordenadas válidas."""

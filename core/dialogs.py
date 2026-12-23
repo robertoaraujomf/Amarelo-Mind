@@ -166,7 +166,8 @@ class FontStyleDialog(QDialog):
 class ColorPickerDialog(QDialog):
     color_changed = Signal(QColor)
     
-    DEFAULT_YELLOW = QColor("#F5C542")
+    # Amarelo padrão dos novos objetos (NODE_COLORS["Normal"]["light"]).
+    DEFAULT_YELLOW = QColor("#FFFF00")
     
     def __init__(self, initial_color=None, parent=None):
         super().__init__(parent)
