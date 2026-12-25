@@ -27,6 +27,7 @@ class SmartConnection(QGraphicsPathItem):
     # Ângulo máximo (graus) para considerar dois trechos como paralelos.
     # Cruzamentos em ângulo maior não são considerados justaposição.
     PARALLEL_ANGLE_DEG = 20.0
+    PARALLEL_ANGLE_COS = math.cos(math.radians(PARALLEL_ANGLE_DEG))
     # Custo equivalente a uma curva/quina. Favorece trajetos com menos curvas
     # em vez de apenas o menor comprimento geométrico.
     BEND_PENALTY = 45.0
@@ -36,6 +37,8 @@ class SmartConnection(QGraphicsPathItem):
     # Folga extra usada para gerar vértices de contorno ao redor de outras
     # linhas durante a busca de rota.
     CONNECTION_OFFSET = LINE_CLEARANCE + 5.0
+    # Limite de segurança de expansões do A* ortogonal para nunca travar a UI.
+    ORTH_MAX_EXPANSIONS = 60000
 
     ORTH_RADIUS = 10.0
     CURVE_RADIUS = 26.0
@@ -338,6 +341,14 @@ class SmartConnection(QGraphicsPathItem):
         if l1 < 1e-9 or l2 < 1e-9:
             return False
 
+        # Rejeição rápida por caixa delimitadora (feita antes das demais
+        # verificações por ser o caso mais comum e mais barato).
+        if (min(p1.x(), p2.x()) - max(q1.x(), q2.x()) >= clearance or
+                min(q1.x(), q2.x()) - max(p1.x(), p2.x()) >= clearance or
+                min(p1.y(), p2.y()) - max(q1.y(), q2.y()) >= clearance or
+                min(q1.y(), q2.y()) - max(p1.y(), p2.y()) >= clearance):
+            return False
+
         # Duas linhas não devem partir/chegar exatamente no mesmo ponto de
         # encosto: mesmo divergindo depois, ficariam sobrepostas na origem.
         if (min(math.hypot(p1.x() - q1.x(), p1.y() - q1.y()),
@@ -346,17 +357,8 @@ class SmartConnection(QGraphicsPathItem):
                 math.hypot(p2.x() - q2.x(), p2.y() - q2.y())) < 1e-6):
             return True
 
-        # Rejeição rápida por caixa delimitadora.
-        if (min(p1.x(), p2.x()) - max(q1.x(), q2.x()) >= clearance or
-                min(q1.x(), q2.x()) - max(p1.x(), p2.x()) >= clearance or
-                min(p1.y(), p2.y()) - max(q1.y(), q2.y()) >= clearance or
-                min(q1.y(), q2.y()) - max(p1.y(), p2.y()) >= clearance):
-            return False
-
-        dot = abs(v1x * v2x + v1y * v2y) / (l1 * l2)
-        dot = max(-1.0, min(1.0, dot))
-        angle_deg = math.degrees(math.acos(dot))
-        if angle_deg > cls.PARALLEL_ANGLE_DEG:
+        dot = abs(v1x * v2x + v1y * v2y)
+        if dot < cls.PARALLEL_ANGLE_COS * l1 * l2:
             return False
 
         return cls._segments_distance(p1, p2, q1, q2) < clearance
@@ -923,6 +925,149 @@ class SmartConnection(QGraphicsPathItem):
     # ------------------------------------------------------------------
     # ROTEAMENTO ORTOGONAL (RETAS COM CURVAS DE 90 GRAUS)
     # ------------------------------------------------------------------
+    @classmethod
+    def _prepare_fast_segments(cls, connection_segments):
+        """Pré-processa segmentos para checagem rápida em rotas ortogonais."""
+        prepared = []
+        cos_limit = cls.PARALLEL_ANGLE_COS
+        for q1, q2 in connection_segments or ():
+            x1 = q1.x()
+            y1 = q1.y()
+            x2 = q2.x()
+            y2 = q2.y()
+            vx = x2 - x1
+            vy = y2 - y1
+            length = math.hypot(vx, vy)
+            if length < 1e-9:
+                continue
+            prepared.append((
+                x1, y1, x2, y2,
+                min(x1, x2), max(x1, x2),
+                min(y1, y2), max(y1, y2),
+                abs(vx) >= cos_limit * length,
+                abs(vy) >= cos_limit * length,
+            ))
+        return prepared
+
+    @classmethod
+    def _fast_orthogonal_edge_clear(cls, p1, p2, rect_data,
+                                    prepared_segments):
+        """Versão numérica de _segment_clear para arestas horizontais/verticais."""
+        ax = p1.x()
+        ay = p1.y()
+        bx = p2.x()
+        by = p2.y()
+        if abs(bx - ax) < 1e-9 and abs(by - ay) < 1e-9:
+            return False
+
+        horizontal = abs(by - ay) < 1e-9
+        min_x = ax if ax < bx else bx
+        max_x = bx if ax < bx else ax
+        min_y = ay if ay < by else by
+        max_y = by if ay < by else ay
+        eps = 1e-9
+
+        for left, top, right, bottom in rect_data:
+            if horizontal:
+                if not (top < ay < bottom):
+                    continue
+                if min(max_x, right) - max(min_x, left) > eps:
+                    return False
+            else:
+                if not (left < ax < right):
+                    continue
+                if min(max_y, bottom) - max(min_y, top) > eps:
+                    return False
+
+        clearance = cls.LINE_CLEARANCE
+        sq_limit = 1e-12
+        for (x1, y1, x2, y2, seg_min_x, seg_max_x,
+             seg_min_y, seg_max_y, near_horizontal,
+             near_vertical) in prepared_segments:
+            if (min_x - seg_max_x >= clearance or
+                    seg_min_x - max_x >= clearance or
+                    min_y - seg_max_y >= clearance or
+                    seg_min_y - max_y >= clearance):
+                continue
+            # Encostos exatamente no mesmo ponto continuam proibidos,
+            # independentemente do ângulo entre os trechos.
+            if ((ax - x1) ** 2 + (ay - y1) ** 2 < sq_limit or
+                    (ax - x2) ** 2 + (ay - y2) ** 2 < sq_limit or
+                    (bx - x1) ** 2 + (by - y1) ** 2 < sq_limit or
+                    (bx - x2) ** 2 + (by - y2) ** 2 < sq_limit):
+                return False
+            if horizontal:
+                if not near_horizontal:
+                    continue
+            elif not near_vertical:
+                continue
+            if cls._segments_distance(
+                    p1, p2, QPointF(x1, y1), QPointF(x2, y2)) < clearance:
+                return False
+        return True
+
+    def _orthogonal_barrier_coords(self, conn_polys, bounds):
+        """Coordenadas úteis para desviar de outras linhas em rotas ortogonais.
+
+        Em vez de cruzar todos os pontos de barreira em ambos os eixos (o que
+        gerava uma grade gigantesca), adiciona apenas os afastamentos no eixo
+        perpendicular relevante para trechos quase horizontais/verticais.
+        Segmentos diagonais não conflitam com trechos ortogonais (cruzam em
+        ângulo significativo), então não precisam gerar coordenadas.
+        """
+        xs = set()
+        ys = set()
+        offset = self.CONNECTION_OFFSET
+        pad = offset + self.LINE_CLEARANCE + 4.0
+        axis_limit = math.tan(math.radians(self.PARALLEL_ANGLE_DEG))
+
+        def add_x(value):
+            if bounds is None or (bounds.left() - 1e-6 <= value <=
+                                  bounds.right() + 1e-6):
+                xs.add(round(float(value), 6))
+
+        def add_y(value):
+            if bounds is None or (bounds.top() - 1e-6 <= value <=
+                                  bounds.bottom() + 1e-6):
+                ys.add(round(float(value), 6))
+
+        for poly in conn_polys or ():
+            if len(poly) < 2:
+                continue
+            for a, b in zip(poly, poly[1:]):
+                dx = b.x() - a.x()
+                dy = b.y() - a.y()
+                if math.hypot(dx, dy) < 1e-6:
+                    continue
+                min_x = min(a.x(), b.x())
+                max_x = max(a.x(), b.x())
+                min_y = min(a.y(), b.y())
+                max_y = max(a.y(), b.y())
+                if bounds is not None and (
+                        max_x + pad < bounds.left() or
+                        min_x - pad > bounds.right() or
+                        max_y + pad < bounds.top() or
+                        min_y - pad > bounds.bottom()):
+                    continue
+
+                near_horizontal = abs(dy) <= abs(dx) * axis_limit
+                near_vertical = abs(dx) <= abs(dy) * axis_limit
+                if near_horizontal:
+                    for y in (a.y() - offset, a.y() + offset,
+                              b.y() - offset, b.y() + offset):
+                        add_y(y)
+                    for x in (a.x() - offset, a.x() + offset,
+                              b.x() - offset, b.x() + offset):
+                        add_x(x)
+                if near_vertical:
+                    for x in (a.x() - offset, a.x() + offset,
+                              b.x() - offset, b.x() + offset):
+                        add_x(x)
+                    for y in (a.y() - offset, a.y() + offset,
+                              b.y() - offset, b.y() + offset):
+                        add_y(y)
+        return xs, ys
+
     def _compute_orthogonal_route(self, source_rect, target_rect):
         """Menor caminho ortogonal livre, com preferência por menos curvas."""
         margin = self.ROUTE_MARGIN
@@ -930,9 +1075,12 @@ class SmartConnection(QGraphicsPathItem):
         tgt_candidates = self._anchor_candidates(target_rect)
         base_bounds = source_rect.united(target_rect)
 
-        def attempt(obstacles, conn_segs, barrier_points):
+        def attempt(bounds, obstacles, conn_segs, conn_polys):
+            # Mantém a precisão original das âncoras/bordas: arredondar podia
+            # deslocar um ponto de encosto para dentro do nó, fazendo o
+            # segmento ser rejeitado como se atravessasse o próprio objeto.
             def rnd(v):
-                return round(float(v), 6)
+                return float(v)
 
             xs = set()
             ys = set()
@@ -947,9 +1095,10 @@ class SmartConnection(QGraphicsPathItem):
             for p, _ in tgt_candidates:
                 xs.add(rnd(p.x()))
                 ys.add(rnd(p.y()))
-            for p in barrier_points:
-                xs.add(rnd(p.x()))
-                ys.add(rnd(p.y()))
+            barrier_xs, barrier_ys = self._orthogonal_barrier_coords(
+                conn_polys, bounds)
+            xs.update(barrier_xs)
+            ys.update(barrier_ys)
 
             xs = sorted(xs)
             ys = sorted(ys)
@@ -958,6 +1107,17 @@ class SmartConnection(QGraphicsPathItem):
 
             x_idx = {v: i for i, v in enumerate(xs)}
             y_idx = {v: i for i, v in enumerate(ys)}
+            nx = len(xs)
+            ny = len(ys)
+            rect_data = [
+                (rect.left(), rect.top(), rect.right(), rect.bottom())
+                for rect in obstacles
+            ]
+            rect_data.append((source_rect.left(), source_rect.top(),
+                              source_rect.right(), source_rect.bottom()))
+            rect_data.append((target_rect.left(), target_rect.top(),
+                              target_rect.right(), target_rect.bottom()))
+            prepared_segments = self._prepare_fast_segments(conn_segs)
 
             anchor_points = set()
             start_pen = {}
@@ -976,6 +1136,8 @@ class SmartConnection(QGraphicsPathItem):
             target_coords = [(rnd(p.x()), rnd(p.y()))
                              for p, _ in tgt_candidates]
             validity_cache = {}
+            heuristic_cache = {}
+            edge_cache = {}
 
             def point_valid(xi, yi):
                 key = (xi, yi)
@@ -1004,6 +1166,10 @@ class SmartConnection(QGraphicsPathItem):
                 return ok
 
             def heuristic(xi, yi):
+                key = (xi, yi)
+                cached = heuristic_cache.get(key)
+                if cached is not None:
+                    return cached
                 x = xs[xi]
                 y = ys[yi]
                 best = math.inf
@@ -1011,6 +1177,7 @@ class SmartConnection(QGraphicsPathItem):
                     d = abs(tx - x) + abs(ty - y)
                     if d < best:
                         best = d
+                heuristic_cache[key] = best
                 return best
 
             # Estado: (xi, yi, direção 0=direita, 1=esquerda, 2=baixo,
@@ -1029,7 +1196,12 @@ class SmartConnection(QGraphicsPathItem):
                 counter += 1
 
             goal = None
+            expanded = 0
+            max_expansions = self.ORTH_MAX_EXPANSIONS
             while heap:
+                if expanded >= max_expansions:
+                    return None
+                expanded += 1
                 f, _, state = heapq.heappop(heap)
                 current_g = g_score.get(state)
                 if current_g is None:
@@ -1044,37 +1216,47 @@ class SmartConnection(QGraphicsPathItem):
 
                 cur_pt = QPointF(xs[xi], ys[yi])
                 current_is_start = incoming == 4 and cur_key in start_pen
+                cell_id = yi * nx + xi
 
                 # Movimentos possíveis: apenas coordenadas vizinhas da grade.
                 moves = []
-                for step in (-1, 1):
-                    nj = xi + step
-                    if 0 <= nj < len(xs):
-                        moves.append((nj, yi, 0 if step > 0 else 1,
-                                      abs(xs[nj] - xs[xi])))
-                for step in (-1, 1):
-                    nj = yi + step
-                    if 0 <= nj < len(ys):
-                        moves.append((xi, nj, 2 if step > 0 else 3,
-                                      abs(ys[nj] - ys[yi])))
+                if xi > 0:
+                    moves.append((xi - 1, yi, 1, xs[xi] - xs[xi - 1]))
+                if xi + 1 < nx:
+                    moves.append((xi + 1, yi, 0, xs[xi + 1] - xs[xi]))
+                if yi > 0:
+                    moves.append((xi, yi - 1, 3, ys[yi] - ys[yi - 1]))
+                if yi + 1 < ny:
+                    moves.append((xi, yi + 1, 2, ys[yi + 1] - ys[yi]))
 
                 for nxi, nyi, new_dir, dist_step in moves:
                     if not point_valid(nxi, nyi):
                         continue
-                    nxt_pt = QPointF(xs[nxi], ys[nyi])
                     nxt_key = (rnd(xs[nxi]), rnd(ys[nyi]))
-                    if current_is_start and not self._anchor_exits_outward(
-                            cur_pt, nxt_pt, source_rect):
-                        continue
-                    if nxt_key in goal_pen:
-                        if not self._anchor_exits_outward(
-                                nxt_pt, cur_pt, target_rect):
+                    nxt_pt = None
+                    if current_is_start or nxt_key in goal_pen:
+                        nxt_pt = QPointF(xs[nxi], ys[nyi])
+                        if current_is_start and not self._anchor_exits_outward(
+                                cur_pt, nxt_pt, source_rect):
                             continue
+                        if nxt_key in goal_pen:
+                            if not self._anchor_exits_outward(
+                                    nxt_pt, cur_pt, target_rect):
+                                continue
                     elif nxt_key in start_pen:
                         continue
-                    if not self._segment_clear(
-                            cur_pt, nxt_pt, source_rect, target_rect,
-                            obstacles, conn_segs):
+
+                    next_id = nyi * nx + nxi
+                    edge_key = ((cell_id, next_id) if cell_id < next_id
+                                else (next_id, cell_id))
+                    clear = edge_cache.get(edge_key)
+                    if clear is None:
+                        if nxt_pt is None:
+                            nxt_pt = QPointF(xs[nxi], ys[nyi])
+                        clear = self._fast_orthogonal_edge_clear(
+                            cur_pt, nxt_pt, rect_data, prepared_segments)
+                        edge_cache[edge_key] = clear
+                    if not clear:
                         continue
 
                     bend = self.BEND_PENALTY if (
@@ -1110,8 +1292,7 @@ class SmartConnection(QGraphicsPathItem):
                     margin + extra, margin + extra)
             obstacles = self._collect_obstacle_rects(bounds, margin)
             conn_segs, conn_polys = self._collect_connection_data(bounds)
-            barrier_points = self._connection_barrier_points(conn_polys)
-            route = attempt(obstacles, conn_segs, barrier_points)
+            route = attempt(bounds, obstacles, conn_segs, conn_polys)
             if route:
                 return route
         return None
