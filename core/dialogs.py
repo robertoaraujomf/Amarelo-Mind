@@ -405,13 +405,14 @@ class ConnectionStyleDialog(QDialog):
         ("curved", "Curvas leves"),
     )
 
-    def __init__(self, current_style="free", parent=None):
+    def __init__(self, current_style="orthogonal", parent=None):
         super().__init__(parent)
         self.setWindowTitle("Personalizar linhas de conexão")
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(400)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Escolha o estilo das linhas de conexão do arquivo atual:"))
+        layout.addWidget(QLabel(
+            "Escolha o estilo das linhas de conexão (aplicado a todos os arquivos):"))
 
         self._group = QButtonGroup(self)
         self._buttons = {}
@@ -422,7 +423,7 @@ class ConnectionStyleDialog(QDialog):
             layout.addWidget(radio)
 
         if current_style not in self._buttons:
-            current_style = "free"
+            current_style = "orthogonal"
         self._buttons[current_style].setChecked(True)
 
         buttons = QDialogButtonBox(
@@ -436,10 +437,10 @@ class ConnectionStyleDialog(QDialog):
         checked = self._group.checkedId()
         if 0 <= checked < len(self.OPTIONS):
             return self.OPTIONS[checked][0]
-        return "free"
+        return "orthogonal"
 
     @staticmethod
-    def get_style_value(current_style="free", parent=None):
+    def get_style_value(current_style="orthogonal", parent=None):
         dialog = ConnectionStyleDialog(current_style, parent)
         result = dialog.exec()
         if result == QDialog.DialogCode.Accepted:

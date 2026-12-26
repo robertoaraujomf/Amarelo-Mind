@@ -423,6 +423,40 @@ class PasteTextCommand(QUndoCommand):
         self.node.text.setHtml(self.old_html)
 
 
+def _update_connections_for_items(scene, items, preview=False):
+    """Recalcula uma única vez as conexões ligadas aos itens informados."""
+    if scene is None:
+        return
+    affected = set(items)
+    if not affected:
+        return
+    try:
+        for conn in scene.items():
+            if not isinstance(conn, SmartConnection):
+                continue
+            if conn.source not in affected and conn.target not in affected:
+                continue
+            conn.prepareGeometryChange()
+            if preview and hasattr(conn, "update_preview_path"):
+                conn.update_preview_path()
+            else:
+                conn.update_path()
+    except Exception:
+        pass
+
+
+def apply_connection_style_globally(style, source_window=None):
+    """Aplica o estilo de conexão a todas as janelas abertas e o persiste."""
+    if style not in SmartConnection.STYLES:
+        style = SmartConnection.DEFAULT_STYLE
+    for widget in QApplication.topLevelWidgets():
+        if hasattr(widget, "apply_connection_style"):
+            widget.apply_connection_style(style, save_config=False)
+    if source_window is not None and hasattr(
+            source_window, "save_connection_style_to_file"):
+        source_window.save_connection_style_to_file(style)
+
+
 class MoveItemCommand(QUndoCommand):
     """Comando para mover um item na cena"""
     def __init__(self, item, old_pos, new_pos, description="Mover objeto"):
@@ -431,57 +465,44 @@ class MoveItemCommand(QUndoCommand):
         self.old_pos = old_pos
         self.new_pos = new_pos
 
-    def redo(self):
-        self.item.prepareGeometryChange()
-        self.item.setPos(self.new_pos)
+    def _move_to(self, pos):
+        if self.item.pos() == pos:
+            return
+        previous = getattr(self.item, "_suppress_connection_updates", False)
+        self.item._suppress_connection_updates = True
+        try:
+            self.item.prepareGeometryChange()
+            self.item.setPos(pos)
+        finally:
+            self.item._suppress_connection_updates = previous
         self._update_connections()
         if self.item.scene():
             self.item.scene().update()
 
+    def redo(self):
+        self._move_to(self.new_pos)
+
     def undo(self):
-        self.item.prepareGeometryChange()
-        self.item.setPos(self.old_pos)
-        self._update_connections()
-        if self.item.scene():
-            self.item.scene().update()
+        self._move_to(self.old_pos)
     
     def _update_connections(self):
         if self.item.scene():
-            try:
-                from core.connection import SmartConnection
-                for conn in self.item.scene().items():
-                    if isinstance(conn, SmartConnection) and (conn.source == self.item or conn.target == self.item):
-                        conn.update_path()
-            except:
-                pass
+            _update_connections_for_items(self.item.scene(), [self.item])
 
 class ConnectionStyleCommand(QUndoCommand):
-    """Aplica um estilo a todas as linhas de conexão do arquivo atual."""
-    def __init__(self, window, old_style, new_style, description="Personalizar linhas de conexão"):
+    """Aplica um estilo a todas as linhas de conexão de todos os arquivos."""
+    def __init__(self, window, old_style, new_style,
+                 description="Personalizar linhas de conexão"):
         super().__init__(description)
         self.window = window
         self.old_style = old_style
         self.new_style = new_style
-        self.old_conn_styles = []
 
     def redo(self):
-        connections = [item for item in self.window.scene.items()
-                       if isinstance(item, SmartConnection)]
-        self.old_conn_styles = [getattr(conn, "style_mode", "free")
-                                for conn in connections]
-        self.window.connection_style = self.new_style
-        for conn in connections:
-            conn.set_style(self.new_style)
-        self.window.scene.update()
+        apply_connection_style_globally(self.new_style, self.window)
 
     def undo(self):
-        from core.connection import SmartConnection as _SmartConnection
-        connections = [item for item in self.window.scene.items()
-                       if isinstance(item, _SmartConnection)]
-        self.window.connection_style = self.old_style
-        for conn, old_style in zip(connections, self.old_conn_styles):
-            conn.set_style(old_style)
-        self.window.scene.update()
+        apply_connection_style_globally(self.old_style, self.window)
 
 
 class ReplaceMediaCommand(QUndoCommand):
@@ -673,7 +694,12 @@ class InfiniteCanvas(QGraphicsView):
                     if isinstance(it, (StyledNode, MediaItem))]
         if selected:
             for item in selected:
+                item._suppress_connection_updates = True
                 item.setPos(item.pos() + delta)
+            for item in selected:
+                item._suppress_connection_updates = False
+            _update_connections_for_items(
+                self.scene(), selected, preview=False)
         else:
             # Pan da tela usando as scrollbars
             h_scroll = self.horizontalScrollBar()
@@ -851,18 +877,25 @@ class InfiniteCanvas(QGraphicsView):
             
             # Mover TODOS os itens selecionados
             delta = current_pos - self._drag_start_pos
+            moved_items = [
+                item for item in self._item_positions
+                if item.isSelected()
+            ]
             
-            # Preparar mudança de geometria para todos os itens selecionados
-            for item, original_pos in self._item_positions.items():
-                if item.isSelected():
-                    item.prepareGeometryChange()
+            # Preparar mudança de geometria; as conexões são atualizadas
+            # apenas uma vez por movimento e em modo leve (sem busca A*).
+            for item in moved_items:
+                item._suppress_connection_updates = True
+                item.prepareGeometryChange()
             
-            # Mover os itens - cada nó atualiza suas conexões via itemChange
             for item, original_pos in self._item_positions.items():
                 if item.isSelected():
                     new_pos = original_pos + delta
                     item.setPos(new_pos)
             
+            _update_connections_for_items(
+                self.scene(), moved_items, preview=True)
+
             # Forçar atualização da cena para redesenhar as conexões
             self.scene().update()
             
@@ -892,11 +925,20 @@ class InfiniteCanvas(QGraphicsView):
         
         # Se estava arrastando um item
         if self._dragging_item and event.button() == Qt.LeftButton:
+            selected_items = [
+                item for item in self._item_positions if item.isSelected()
+            ]
+            for item in self._item_positions:
+                item._suppress_connection_updates = False
             # Se não foi um drag real (apenas um clique), restaurar posições originais
             if not self._is_dragging:
                 for item, original_pos in self._item_positions.items():
                     item.setPos(original_pos)
             else:
+                # Recalcula os trajetos definitivos uma única vez ao soltar.
+                _update_connections_for_items(
+                    self.scene(), selected_items, preview=False)
+
                 # Rastrear movimento para undo/redo
                 main_window = QApplication.activeWindow()
                 if hasattr(main_window, 'undo_stack'):
@@ -1367,8 +1409,8 @@ class AmareloMainWindow(QMainWindow):
 
         # Alinhar ativo por padrão
         self.alinhar_ativo = True
-        # Estilo das linhas de conexão do arquivo atual
-        self.connection_style = "free"
+        # Estilo global das linhas de conexão (vale para todos os arquivos)
+        self.connection_style = self.load_connection_style_from_file()
         
         # Tema atual e modo claro/escuro
         self.current_theme_name = "Verde"
@@ -1514,6 +1556,66 @@ class AmareloMainWindow(QMainWindow):
                 )
         except Exception as e:
             print(f"Aviso: Não foi possível salvar tema: {e}")
+
+    def _get_settings_file(self):
+        config_dir = os.path.join(
+            os.path.expanduser("~"), ".config", "amarelo-mind")
+        os.makedirs(config_dir, exist_ok=True)
+        return os.path.join(config_dir, "settings.json")
+
+    def load_connection_style_from_file(self):
+        """Carrega o estilo global de conexão (padrão: ortogonal)."""
+        style = SmartConnection.DEFAULT_STYLE
+        settings_file = self._get_settings_file()
+        if os.path.exists(settings_file):
+            try:
+                with open(settings_file, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                saved_style = saved.get("connection_style")
+                if saved_style in SmartConnection.STYLES:
+                    style = saved_style
+            except Exception as e:
+                print(f"Aviso: Não foi possível ler configurações: {e}")
+        return style
+
+    def save_connection_style_to_file(self, style=None):
+        """Salva o estilo global de conexão em settings.json."""
+        if style is None:
+            style = self.connection_style
+        if style not in SmartConnection.STYLES:
+            style = SmartConnection.DEFAULT_STYLE
+        settings_file = self._get_settings_file()
+        data = {}
+        if os.path.exists(settings_file):
+            try:
+                with open(settings_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data["connection_style"] = style
+        try:
+            with open(settings_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            print(f"Aviso: Não foi possível salvar configurações: {e}")
+
+    def apply_connection_style(self, style, save_config=False):
+        """Aplica o estilo às conexões desta janela (e opcionalmente salva)."""
+        if style not in SmartConnection.STYLES:
+            style = SmartConnection.DEFAULT_STYLE
+        self.connection_style = style
+        changed = False
+        for item in self.scene.items():
+            if isinstance(item, SmartConnection):
+                if item.style_mode != style:
+                    item.set_style(style)
+                    changed = True
+        if changed:
+            self.scene.update()
+        if save_config:
+            self.save_connection_style_to_file(style)
 
     def apply_theme(self, theme_name):
         if theme_name not in THEMES:
@@ -2412,11 +2514,11 @@ class AmareloMainWindow(QMainWindow):
         self.scene.update()
 
     def customize_connection_lines(self):
-        """Abre a janela modal para personalizar as linhas do arquivo atual."""
+        """Abre a janela modal para personalizar as linhas de todos os arquivos."""
         from core.connection import SmartConnection
         style, ok = ConnectionStyleDialog.get_style_value(
             self.connection_style, self)
-        if not ok or not style:
+        if not ok or not style or style == self.connection_style:
             return
         self.undo_stack.push(ConnectionStyleCommand(
             self, self.connection_style, style))
@@ -2817,7 +2919,8 @@ class AmareloMainWindow(QMainWindow):
             obj.sceneBoundingRect().right() + 80,
             obj.sceneBoundingRect().top()
         )
-        nodes_map, connections = self.persistence.import_from_file(path, offset=anchor)
+        nodes_map, connections = self.persistence.import_from_file(
+            path, offset=anchor, connection_style=self.connection_style)
         if nodes_map is None:
             QMessageBox.critical(self, "Erro", "Falha ao importar o arquivo selecionado.")
             return
@@ -2927,7 +3030,8 @@ class AmareloMainWindow(QMainWindow):
         #    em outra instância) + imagem PNG (para colar em outro aplicativo).
         object_items, conn_items = self._selection_clipboard_items()
         render_items = list(object_items) + list(conn_items)
-        payload = self.persistence.serialize_selection(self.scene)
+        payload = self.persistence.serialize_selection(
+            self.scene, self.connection_style)
         image = self._render_items_to_image(render_items) if render_items else None
 
         if payload is None and image is None:
@@ -2971,7 +3075,8 @@ class AmareloMainWindow(QMainWindow):
 
     def _paste_payload(self, data):
         """Recria na cena os objetos/conexões de um payload do clipboard."""
-        nodes_map, connections = self.persistence.import_from_data(data)
+        nodes_map, connections = self.persistence.import_from_data(
+            data, connection_style=self.connection_style)
         if not nodes_map:
             return False
 
@@ -3260,6 +3365,8 @@ class AmareloMainWindow(QMainWindow):
             horizontal = span_x >= span_y
 
         old_positions = {item: item.pos() for item in sel}
+        for item in sel:
+            item._suppress_connection_updates = True
 
         if horizontal:
             ordered = sorted(sel, key=lambda it: centers[it].x())
@@ -3296,15 +3403,13 @@ class AmareloMainWindow(QMainWindow):
                 it.moveBy(target_x - r.center().x(), current_y - r.top())
                 current_y += r.height() + gap
 
+        for item in sel:
+            item._suppress_connection_updates = False
         moved = [item for item in sel if item.pos() != old_positions[item]]
         # Recalcula o trajeto de todas as conexões ligadas aos objetos movidos
         # antes de redesenhar, garantindo que as linhas assumam o menor
         # caminho entre as novas posições.
-        for conn in self.scene.items():
-            if isinstance(conn, SmartConnection) and any(
-                    conn.source is item or conn.target is item for item in moved):
-                conn.prepareGeometryChange()
-                conn.update_path()
+        _update_connections_for_items(self.scene, moved, preview=False)
         self.scene.update()
         for item in moved:
             self.undo_stack.push(MoveItemCommand(
@@ -3961,7 +4066,7 @@ class AmareloMainWindow(QMainWindow):
 <h3>🔗 Conectando nós</h3>
 <ul>
 <li>Selecione dois nós e clique em <b>Conectar</b> para criar uma conexão</li>
-<li>Use <b>Personalizar linhas de conexão</b> para mudar o estilo de todas as linhas do arquivo</li>
+<li>Use <b>Personalizar linhas de conexão</b> para mudar o estilo de todas as linhas (vale para todos os arquivos)</li>
 <li>As conexões são automáticas e se ajustam quando você move os nós</li>
 </ul>
 
@@ -4022,7 +4127,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.18</b></p>
+<p><b>Versão 1.6.19</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 

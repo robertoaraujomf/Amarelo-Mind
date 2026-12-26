@@ -12,6 +12,25 @@ from .node_styles import NODE_COLORS, NODE_STATE
 MIN_W, MIN_H = 80, 50
 
 
+def _update_node_connections(node, preview=False):
+    """Atualiza (ou pré-visualiza) as conexões ligadas a um objeto."""
+    scene = node.scene() if hasattr(node, "scene") else None
+    if scene is None:
+        return
+    try:
+        from core.connection import SmartConnection
+        for item in scene.items():
+            if isinstance(item, SmartConnection) and (
+                    item.source is node or item.target is node):
+                item.prepareGeometryChange()
+                if preview and hasattr(item, "update_preview_path"):
+                    item.update_preview_path()
+                else:
+                    item.update_path()
+    except Exception:
+        pass
+
+
 class SelectionAwareTextItem(QGraphicsTextItem):
     """QGraphicsTextItem que emite sinais quando há seleção de texto"""
     selectionChanged = Signal(bool)  # True se há seleção, False caso contrário
@@ -95,24 +114,39 @@ class Handle(QGraphicsRectItem):
         self._is_resizing = False
 
     def mousePressEvent(self, event):
-        # Inicia redimensionamento
+        # Inicia redimensionamento; evita recalcular rotas a cada pixel.
         self._is_resizing = True
+        self.parent_node._suppress_connection_updates = True
         event.accept()
 
     def mouseMoveEvent(self, event):
         # Redimensiona durante o movimento do mouse
         if self._is_resizing:
-            self.parent_node.resize_from_corner(self.corner, event.scenePos())
+            try:
+                self.parent_node.resize_from_corner(
+                    self.corner, event.scenePos(), preview=True)
+            except TypeError:
+                self.parent_node.resize_from_corner(
+                    self.corner, event.scenePos())
+                _update_node_connections(self.parent_node, preview=True)
         event.accept()
 
     def mouseReleaseEvent(self, event):
-        # Finaliza o redimensionamento
+        # Finaliza o redimensionamento e recalcula o trajeto definitivo uma vez
+        was_resizing = self._is_resizing
         self._is_resizing = False
+        self.parent_node._suppress_connection_updates = False
+        if was_resizing:
+            if hasattr(self.parent_node, "_update_connections"):
+                self.parent_node._update_connections()
+            else:
+                _update_node_connections(self.parent_node)
         event.accept()
 class StyledNode(QGraphicsRectItem):
     def __init__(self, x, y, w=200, h=100, node_type="Normal", brush=None):
         super().__init__(0, 0, w, h)
 
+        self._suppress_connection_updates = False
         self.setPos(x, y)
         self.setFlags(
             QGraphicsRectItem.ItemIsMovable |
@@ -274,7 +308,7 @@ class StyledNode(QGraphicsRectItem):
             return path
         return super().shape()
 
-    def resize_from_corner(self, corner, scene_pos):
+    def resize_from_corner(self, corner, scene_pos, preview=False):
         if self._is_title:
             return
         self.prepareGeometryChange()
@@ -321,18 +355,23 @@ class StyledNode(QGraphicsRectItem):
         self._update_media_proxy_geometry()
         self.width = self.rect().width()
         self.height = self.rect().height()
-        self._update_connections()
+        self._update_connections(preview=preview)
 
-    def _update_connections(self):
+    def _update_connections(self, preview=False):
         """Atualiza todas as conexões ligadas a este nó (origem ou destino)."""
         if not self.scene():
+            return
+        if self._suppress_connection_updates and not preview:
             return
         try:
             from core.connection import SmartConnection
             for item in self.scene().items():
                 if isinstance(item, SmartConnection) and (item.source == self or item.target == self):
                     item.prepareGeometryChange()
-                    item.update_path()
+                    if preview and hasattr(item, "update_preview_path"):
+                        item.update_preview_path()
+                    else:
+                        item.update_path()
         except Exception:
             pass
 

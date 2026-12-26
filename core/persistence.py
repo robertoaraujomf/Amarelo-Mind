@@ -3,6 +3,9 @@ import os
 from typing import Dict, List, Any
 from PySide6.QtGui import QColor
 
+DEFAULT_CONNECTION_STYLE = "orthogonal"
+
+
 class PersistenceManager:
     """Gerencia salvamento e carregamento de projetos Amarelo Mind"""
     
@@ -36,7 +39,7 @@ class PersistenceManager:
             "is_title": bool(getattr(item, "_is_title", False))
         }
 
-    def serialize_selection(self, scene):
+    def serialize_selection(self, scene, connection_style=None):
         """Monta um payload JSON com os objetos e conexões selecionados.
 
         Inclui automaticamente os objetos nas pontas de conexões selecionadas
@@ -74,14 +77,11 @@ class PersistenceManager:
                 connections_data.append({
                     "source_id": id(item.source),
                     "target_id": id(item.target),
-                    "style": getattr(item, "style_mode", "free"),
+                    "style": getattr(
+                        item, "style_mode", DEFAULT_CONNECTION_STYLE),
                 })
 
-        connection_style = "free"
-        for item in scene.items():
-            if isinstance(item, SmartConnection):
-                connection_style = getattr(item, "style_mode", "free")
-                break
+        connection_style = connection_style or DEFAULT_CONNECTION_STYLE
 
         return {
             "version": self.FILE_VERSION,
@@ -111,7 +111,8 @@ class PersistenceManager:
             
             data = {
                 "version": self.FILE_VERSION,
-                "connection_style": connection_style or "free",
+                "connection_style": (connection_style or
+                                     DEFAULT_CONNECTION_STYLE),
                 "nodes": [],
                 "connections": []
             }
@@ -131,7 +132,9 @@ class PersistenceManager:
                         conn_data = {
                             "source_id": id(item.source),
                             "target_id": id(item.target),
-                            "style": getattr(item, "style_mode", "free"),
+                            "style": getattr(
+                                item, "style_mode",
+                                DEFAULT_CONNECTION_STYLE),
                         }
                         data["connections"].append(conn_data)
                     except:
@@ -221,9 +224,16 @@ class PersistenceManager:
                 if window and hasattr(node.text, 'selectionChanged'):
                     node.text.selectionChanged.connect(window.update_button_states)
             
-            # Reconstruir conexões
+            # Reconstruir conexões usando o estilo global do aplicativo.
+            # O estilo é uma preferência única para todos os arquivos: ao
+            # abrir qualquer mapa, todas as conexões usam o estilo atual.
             connections_list = data.get("connections", [])
-            file_style = data.get("connection_style", "free")
+            target_style = getattr(
+                window, "connection_style",
+                getattr(SmartConnection, "DEFAULT_STYLE",
+                        DEFAULT_CONNECTION_STYLE))
+            if target_style not in SmartConnection.STYLES:
+                target_style = DEFAULT_CONNECTION_STYLE
             print(f"DEBUG: Carregando {len(connections_list)} conexões")
             
             for conn_data in connections_list:
@@ -234,21 +244,20 @@ class PersistenceManager:
                 if source_id in self.nodes_map and target_id in self.nodes_map:
                     source = self.nodes_map[source_id]
                     target = self.nodes_map[target_id]
-                    style = conn_data.get("style", file_style)
-                    connection = SmartConnection(source, target, style)
+                    connection = SmartConnection(source, target, target_style)
                     scene.addItem(connection)
                     print(f"DEBUG: Conexão criada com sucesso")
                 else:
                     print(f"DEBUG: ERRO - Nós não encontrados: {source_id}, {target_id}")
 
             if window is not None:
-                window.connection_style = file_style
+                window.connection_style = target_style
             return True
         except Exception as e:
             print(f"Erro ao carregar projeto: {e}")
             return False
 
-    def import_from_data(self, data, offset=None):
+    def import_from_data(self, data, offset=None, connection_style=None):
         """Reconstrói nós/conexões a partir de um dicionário JSON.
 
         Usado tanto para importar arquivos quanto para colar objetos vindos
@@ -275,21 +284,27 @@ class PersistenceManager:
                 nodes_map[node_key] = node
 
             connections_list = []
-            file_style = data.get("connection_style", "free")
+            target_style = (connection_style or
+                            getattr(SmartConnection, "DEFAULT_STYLE",
+                                    DEFAULT_CONNECTION_STYLE))
+            if target_style not in SmartConnection.STYLES:
+                target_style = DEFAULT_CONNECTION_STYLE
             for conn_data in data.get("connections", []):
                 source_id = conn_data.get("source_id")
                 target_id = conn_data.get("target_id")
                 if source_id in nodes_map and target_id in nodes_map:
-                    style = conn_data.get("style", file_style)
                     connections_list.append(
-                        SmartConnection(nodes_map[source_id], nodes_map[target_id], style)
+                        SmartConnection(
+                            nodes_map[source_id], nodes_map[target_id],
+                            target_style)
                     )
 
             return nodes_map, connections_list
         except Exception:
             return None, None
 
-    def import_from_file(self, file_path: str, offset=None):
+    def import_from_file(self, file_path: str, offset=None,
+                         connection_style=None):
         """Importa nós/conexões de um arquivo sem limpar a cena.
 
         Args:
@@ -310,7 +325,8 @@ class PersistenceManager:
             with open(file_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
 
-            return self.import_from_data(data, offset=offset)
+            return self.import_from_data(
+                data, offset=offset, connection_style=connection_style)
         except Exception as e:
             print(f"Erro ao importar projeto: {e}")
             return None, None

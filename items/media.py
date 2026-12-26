@@ -193,7 +193,8 @@ class MediaImageItem(MediaItem):
         if change == QGraphicsItem.ItemSelectedChange:
             self._set_handles_visible(bool(value))
         if change == QGraphicsItem.ItemPositionHasChanged:
-            if self.scene():
+            if (self.scene() and
+                    not getattr(self, "_suppress_connection_updates", False)):
                 try:
                     from core.connection import SmartConnection
                     for item in self.scene().items():
@@ -521,7 +522,8 @@ class MediaAVSliderItem(MediaItem):
         if change == QGraphicsItem.ItemSelectedChange:
             self._set_handles_visible(bool(value))
         if change == QGraphicsItem.ItemPositionHasChanged:
-            if self.scene():
+            if (self.scene() and
+                    not getattr(self, "_suppress_connection_updates", False)):
                 try:
                     from core.connection import SmartConnection
                     for item in self.scene().items():
@@ -796,7 +798,8 @@ class MediaAVItem(MediaItem):
         if change == QGraphicsItem.ItemSelectedChange:
             self._set_handles_visible(bool(value))
         if change == QGraphicsItem.ItemPositionHasChanged:
-            if self.scene():
+            if (self.scene() and
+                    not getattr(self, "_suppress_connection_updates", False)):
                 try:
                     from core.connection import SmartConnection
                     for item in self.scene().items():
@@ -1246,7 +1249,8 @@ class MediaSliderImageItem(MediaItem):
         if change == QGraphicsItem.ItemSelectedChange:
             self._set_handles_visible(bool(value))
         if change == QGraphicsItem.ItemPositionHasChanged:
-            if self.scene():
+            if (self.scene() and
+                    not getattr(self, "_suppress_connection_updates", False)):
                 try:
                     from core.connection import SmartConnection
                     for item in self.scene().items():

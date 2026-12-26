@@ -13,6 +13,7 @@ class SmartConnection(QGraphicsPathItem):
     STYLE_CURVED = "curved"
 
     STYLES = (STYLE_FREE, STYLE_ORTHOGONAL, STYLE_CURVED)
+    DEFAULT_STYLE = STYLE_ORTHOGONAL
     STYLE_LABELS = {
         STYLE_FREE: "Retas livres",
         STYLE_ORTHOGONAL: "Retas, com curvas de 90 graus",
@@ -37,18 +38,19 @@ class SmartConnection(QGraphicsPathItem):
     # Folga extra usada para gerar vértices de contorno ao redor de outras
     # linhas durante a busca de rota.
     CONNECTION_OFFSET = LINE_CLEARANCE + 5.0
-    # Limite de segurança de expansões do A* ortogonal para nunca travar a UI.
-    ORTH_MAX_EXPANSIONS = 60000
+    # Limites de segurança de expansões do A* ortogonal para nunca travar a UI.
+    ORTH_MAX_EXPANSIONS = 8000
+    ORTH_TOTAL_EXPANSIONS = 16000
 
     ORTH_RADIUS = 10.0
     CURVE_RADIUS = 26.0
 
-    def __init__(self, source, target, style_mode=STYLE_FREE):
+    def __init__(self, source, target, style_mode=DEFAULT_STYLE):
         super().__init__()
         self.source = source
         self.target = target
         if style_mode not in self.STYLES:
-            style_mode = self.STYLE_FREE
+            style_mode = self.DEFAULT_STYLE
         self.style_mode = style_mode
         # Azul conforme solicitado para o ícone de conexão
         self.setPen(QPen(QColor("#0078d4"), 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
@@ -69,12 +71,11 @@ class SmartConnection(QGraphicsPathItem):
     def set_style(self, style_mode):
         """Define o estilo visual da linha e recalcula o trajeto."""
         if style_mode not in self.STYLES:
-            style_mode = self.STYLE_FREE
-        if style_mode != self.style_mode:
-            self.style_mode = style_mode
-            self.update_path()
-        else:
-            self.update_path()
+            style_mode = self.DEFAULT_STYLE
+        if style_mode == self.style_mode:
+            return
+        self.style_mode = style_mode
+        self.update_path()
 
     # ------------------------------------------------------------------
     # ROTEAMENTO
@@ -101,6 +102,12 @@ class SmartConnection(QGraphicsPathItem):
         points = None
         if self.style_mode == self.STYLE_ORTHOGONAL:
             points = self._compute_orthogonal_route(source_rect, target_rect)
+            if not points or len(points) < 2:
+                # Mesmo em situações extremas (objetos sobrepostos, por
+                # exemplo), o estilo ortogonal nunca deve cair em uma linha
+                # diagonal: usa uma rota de emergência com curvas de 90°.
+                points = self._compute_orthogonal_fallback_route(
+                    source_rect, target_rect)
 
         if not points or len(points) < 2:
             points = self._compute_shortest_route(source_rect, target_rect)
@@ -125,6 +132,103 @@ class SmartConnection(QGraphicsPathItem):
         self.setPath(path)
         self._route_points = [QPointF(p) for p in points]
         self._refresh_collider_cache()
+
+    def update_preview_path(self):
+        """Atualiza a linha com um trajeto leve durante arrastes/redimensões.
+
+        Não faz busca A* nem verificação de colisões: o trajeto definitivo é
+        recalculado uma única vez ao soltar o objeto. Isso evita que mover um
+        nó com muitas conexões ortogonais trave a interface.
+        """
+        if not self.source or not self.target:
+            return
+        if not self.source.scene() or not self.target.scene():
+            return
+
+        source_rect = self.source.sceneBoundingRect()
+        target_rect = self.target.sceneBoundingRect()
+        points = self._compute_preview_route(source_rect, target_rect)
+        if not points or len(points) < 2:
+            return
+        path = self._build_preview_path(points)
+        self.setPath(path)
+        self._route_points = [QPointF(p) for p in points]
+        self._refresh_collider_cache()
+
+    def _compute_preview_route(self, source_rect, target_rect):
+        """Trajeto simples (sem busca) para acompanhar o arraste."""
+        sc = source_rect.center()
+        tc = target_rect.center()
+        dx = tc.x() - sc.x()
+        dy = tc.y() - sc.y()
+
+        horizontal = abs(dx) >= abs(dy)
+        if horizontal:
+            if dx >= 0:
+                start = QPointF(source_rect.right(), sc.y())
+                end = QPointF(target_rect.left(), tc.y())
+            else:
+                start = QPointF(source_rect.left(), sc.y())
+                end = QPointF(target_rect.right(), tc.y())
+        else:
+            if dy >= 0:
+                start = QPointF(sc.x(), source_rect.bottom())
+                end = QPointF(tc.x(), target_rect.top())
+            else:
+                start = QPointF(sc.x(), source_rect.top())
+                end = QPointF(tc.x(), target_rect.bottom())
+
+        if self.style_mode != self.STYLE_ORTHOGONAL:
+            return [start, end]
+
+        if abs(start.x() - end.x()) < 1e-6 or abs(start.y() - end.y()) < 1e-6:
+            return [start, end]
+
+        if horizontal:
+            mid_x = (start.x() + end.x()) / 2.0
+            return [
+                start,
+                QPointF(mid_x, start.y()),
+                QPointF(mid_x, end.y()),
+                end,
+            ]
+        mid_y = (start.y() + end.y()) / 2.0
+        return [
+            start,
+            QPointF(start.x(), mid_y),
+            QPointF(end.x(), mid_y),
+            end,
+        ]
+
+    def _build_preview_path(self, points):
+        """Caminho leve para o modo interativo, sem checagens caras."""
+        pts = self._simplify_polyline([QPointF(p) for p in points])
+        if len(pts) < 2:
+            pts = [QPointF(p) for p in points]
+
+        if self.style_mode == self.STYLE_ORTHOGONAL:
+            return self._rounded_polyline_path(pts, self.ORTH_RADIUS)
+
+        path = QPainterPath()
+        path.moveTo(pts[0])
+        if self.style_mode == self.STYLE_CURVED and len(pts) == 2:
+            start, end = pts[0], pts[1]
+            dx = end.x() - start.x()
+            dy = end.y() - start.y()
+            distance = math.hypot(dx, dy)
+            if distance >= 20:
+                perp_x = -dy / distance
+                perp_y = dx / distance
+                offset = min(distance * 0.14, 32.0)
+                c1 = QPointF(start.x() + dx * 0.30 + perp_x * offset,
+                             start.y() + dy * 0.30 + perp_y * offset)
+                c2 = QPointF(start.x() + dx * 0.70 + perp_x * offset,
+                             start.y() + dy * 0.70 + perp_y * offset)
+                path.cubicTo(c1, c2, end)
+                return path
+        for point in pts[1:]:
+            path.lineTo(point)
+        return path
 
     def _build_path(self, points, source_rect, target_rect, obstacle_rects,
                     connection_segments=None):
@@ -325,6 +429,126 @@ class SmartConnection(QGraphicsPathItem):
             cls._point_segment_distance(d, a, b),
         )
 
+    @staticmethod
+    def _segments_intersect_num(ax, ay, bx, by, cx, cy, dx, dy):
+        def cross(ox, oy, px, py, qx, qy):
+            return ((px - ox) * (qy - oy) - (py - oy) * (qx - ox))
+
+        eps = 1e-9
+        o1 = cross(ax, ay, bx, by, cx, cy)
+        o2 = cross(ax, ay, bx, by, dx, dy)
+        o3 = cross(cx, cy, dx, dy, ax, ay)
+        o4 = cross(cx, cy, dx, dy, bx, by)
+        if ((o1 > eps and o2 < -eps) or (o1 < -eps and o2 > eps)):
+            if ((o3 > eps and o4 < -eps) or (o3 < -eps and o4 > eps)):
+                return True
+        for px, py, qx, qy, rx, ry in (
+                (ax, ay, bx, by, cx, cy),
+                (ax, ay, bx, by, dx, dy),
+                (cx, cy, dx, dy, ax, ay),
+                (cx, cy, dx, dy, bx, by)):
+            if abs((qx - px) * (ry - py) - (qy - py) * (rx - px)) <= eps:
+                if (min(px, qx) - eps <= rx <= max(px, qx) + eps and
+                        min(py, qy) - eps <= ry <= max(py, qy) + eps):
+                    return True
+        return False
+
+    @staticmethod
+    def _point_segment_distance_num(px, py, ax, ay, bx, by):
+        dx = bx - ax
+        dy = by - ay
+        l2 = dx * dx + dy * dy
+        if l2 < 1e-12:
+            return math.hypot(px - ax, py - ay)
+        t = ((px - ax) * dx + (py - ay) * dy) / l2
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+        return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+    @classmethod
+    def _segments_distance_num(cls, ax, ay, bx, by, cx, cy, dx, dy):
+        if cls._segments_intersect_num(
+                ax, ay, bx, by, cx, cy, dx, dy):
+            return 0.0
+        return min(
+            cls._point_segment_distance_num(ax, ay, cx, cy, dx, dy),
+            cls._point_segment_distance_num(bx, by, cx, cy, dx, dy),
+            cls._point_segment_distance_num(cx, cy, ax, ay, bx, by),
+            cls._point_segment_distance_num(dx, dy, ax, ay, bx, by),
+        )
+
+    @classmethod
+    def _prepare_generic_segments(cls, connection_segments):
+        prepared = []
+        for q1, q2 in connection_segments or ():
+            x1 = q1.x()
+            y1 = q1.y()
+            x2 = q2.x()
+            y2 = q2.y()
+            vx = x2 - x1
+            vy = y2 - y1
+            length = math.hypot(vx, vy)
+            if length < 1e-9:
+                continue
+            prepared.append((
+                x1, y1, x2, y2,
+                min(x1, x2), max(x1, x2),
+                min(y1, y2), max(y1, y2),
+                vx, vy, length,
+            ))
+        return prepared
+
+    @classmethod
+    def _fast_generic_edge_clear(cls, p1, p2, rect_data, prepared_segments,
+                                 clearance=None):
+        """Checagem numérica de colisão para arestas em qualquer ângulo."""
+        ax = p1.x()
+        ay = p1.y()
+        bx = p2.x()
+        by = p2.y()
+        vx = bx - ax
+        vy = by - ay
+        length = math.hypot(vx, vy)
+        if length < 1e-9:
+            return False
+        min_x = ax if ax < bx else bx
+        max_x = bx if ax < bx else ax
+        min_y = ay if ay < by else by
+        max_y = by if ay < by else ay
+
+        for left, top, right, bottom in rect_data:
+            if (right < min_x or left > max_x or
+                    bottom < min_y or top > max_y):
+                continue
+            if cls._segment_intersects_rect_interior_xy(
+                    ax, ay, bx, by, left, top, right, bottom):
+                return False
+
+        if clearance is None:
+            clearance = cls.LINE_CLEARANCE
+        cos_limit = cls.PARALLEL_ANGLE_COS
+        sq_limit = 1e-12
+        for (x1, y1, x2, y2, seg_min_x, seg_max_x,
+             seg_min_y, seg_max_y, svx, svy, seg_len) in prepared_segments:
+            if (min_x - seg_max_x >= clearance or
+                    seg_min_x - max_x >= clearance or
+                    min_y - seg_max_y >= clearance or
+                    seg_min_y - max_y >= clearance):
+                continue
+            if ((ax - x1) ** 2 + (ay - y1) ** 2 < sq_limit or
+                    (ax - x2) ** 2 + (ay - y2) ** 2 < sq_limit or
+                    (bx - x1) ** 2 + (by - y1) ** 2 < sq_limit or
+                    (bx - x2) ** 2 + (by - y2) ** 2 < sq_limit):
+                return False
+            if abs(vx * svx + vy * svy) < cos_limit * length * seg_len:
+                continue
+            if cls._segments_distance_num(
+                    ax, ay, bx, by, x1, y1, x2, y2) < clearance:
+                return False
+        return True
+
     @classmethod
     def _segments_conflict(cls, p1, p2, q1, q2, clearance):
         """True se os trechos são justapostos/paralelos e próximos demais.
@@ -411,16 +635,17 @@ class SmartConnection(QGraphicsPathItem):
         return True
 
     @staticmethod
-    def _segment_intersects_rect_interior(p1, p2, rect):
-        """True se o segmento p1-p2 atravessa o interior do retângulo."""
+    def _segment_intersects_rect_interior_xy(x1, y1, x2, y2,
+                                             left, top, right, bottom):
+        """Versão numérica de _segment_intersects_rect_interior."""
         eps = 1e-9
-        dx = p2.x() - p1.x()
-        dy = p2.y() - p1.y()
+        dx = x2 - x1
+        dy = y2 - y1
         t_min, t_max = 0.0, 1.0
 
         for coord, delta, lo, hi in (
-            (p1.x(), dx, rect.left(), rect.right()),
-            (p1.y(), dy, rect.top(), rect.bottom()),
+            (x1, dx, left, right),
+            (y1, dy, top, bottom),
         ):
             if abs(delta) < eps:
                 if not (lo < coord < hi):
@@ -438,6 +663,13 @@ class SmartConnection(QGraphicsPathItem):
                 return False
 
         return (t_max - t_min) > eps and t_max > eps and t_min < 1.0 - eps
+
+    @staticmethod
+    def _segment_intersects_rect_interior(p1, p2, rect):
+        """True se o segmento p1-p2 atravessa o interior do retângulo."""
+        return SmartConnection._segment_intersects_rect_interior_xy(
+            p1.x(), p1.y(), p2.x(), p2.y(),
+            rect.left(), rect.top(), rect.right(), rect.bottom())
 
     @classmethod
     def _point_in_rect_interior(cls, point, rect):
@@ -508,15 +740,24 @@ class SmartConnection(QGraphicsPathItem):
             self._collider_segments = []
             self._collider_polyline = []
             return
-        length = path.length()
-        if length < 1e-6:
-            self._collider_segments = []
-            self._collider_polyline = []
-            return
 
-        samples = max(2, min(400, int(length / 4.0) + 1))
-        points = [path.pointAtPercent(i / samples) for i in range(samples + 1)]
-        simplified = self._simplify_rdp(points, 1.0)
+        # Nos estilos retos/ortogonais a geometria real é a própria polilinha
+        # da rota. Amostrar os cantos arredondados criava pequenos trechos
+        # diagonais que podiam ser confundidos com linhas paralelas próximas
+        # perto de um cruzamento perpendicular (falso positivo).
+        if (self.style_mode in (self.STYLE_ORTHOGONAL, self.STYLE_FREE)
+                and len(self._route_points) >= 2):
+            simplified = [QPointF(p) for p in self._route_points]
+        else:
+            length = path.length()
+            if length < 1e-6:
+                self._collider_segments = []
+                self._collider_polyline = []
+                return
+            samples = max(2, min(400, int(length / 4.0) + 1))
+            points = [path.pointAtPercent(i / samples)
+                      for i in range(samples + 1)]
+            simplified = self._simplify_rdp(points, 1.0)
         segments = []
         for a, b in zip(simplified, simplified[1:]):
             if math.hypot(b.x() - a.x(), b.y() - a.y()) > 1e-7:
@@ -687,6 +928,25 @@ class SmartConnection(QGraphicsPathItem):
         if best is not None:
             return [best[1], best[2]]
 
+        # 1c) Se todos os pontos de encosto de um dos lados estiverem dentro
+        # de outro objeto (objetos sobrepostos, por exemplo), não há caminho
+        # livre possível: evita montar o grafo de visibilidade inteiro.
+        all_obstacles = self._collect_obstacle_rects(None, margin)
+        if (not any(not self._anchor_blocked_by_rects(p, all_obstacles)
+                    for p, _ in src_candidates) or
+                not any(not self._anchor_blocked_by_rects(p, all_obstacles)
+                        for p, _ in tgt_candidates)):
+            best_any = None
+            for start in primary_s:
+                for end in primary_t:
+                    distance = math.hypot(
+                        end.x() - start.x(), end.y() - start.y())
+                    if best_any is None or distance < best_any[0]:
+                        best_any = (distance, start, end)
+            if best_any is not None:
+                return [best_any[1], best_any[2]]
+            return None
+
         # 2) Caminho com desvios: grafo de visibilidade com cantos dos
         #    objetos, contornos das outras linhas e âncoras.
         for extra in (120.0, 400.0):
@@ -807,6 +1067,18 @@ class SmartConnection(QGraphicsPathItem):
             angle = math.atan2(p2.y() - p1.y(), p2.x() - p1.x())
             return int(round(angle / (math.pi / 8.0))) % 16
 
+        rect_data = [
+            (rect.left(), rect.top(), rect.right(), rect.bottom())
+            for rect in obstacles
+        ]
+        rect_data.append((source_rect.left(), source_rect.top(),
+                          source_rect.right(), source_rect.bottom()))
+        rect_data.append((target_rect.left(), target_rect.top(),
+                          target_rect.right(), target_rect.bottom()))
+        prepared_segments = self._prepare_generic_segments(
+            connection_segments)
+        point_cache = [QPointF(v[0], v[1]) for v in vertices]
+
         adjacency = [[] for _ in range(n)]
         for i in range(n):
             for j in range(i + 1, n):
@@ -814,8 +1086,8 @@ class SmartConnection(QGraphicsPathItem):
                     continue
                 if kinds[i] == 't' and kinds[j] == 't':
                     continue
-                p1 = point(i)
-                p2 = point(j)
+                p1 = point_cache[i]
+                p2 = point_cache[j]
                 if kinds[i] == 's' and not self._anchor_exits_outward(
                         p1, p2, source_rect):
                     continue
@@ -828,9 +1100,8 @@ class SmartConnection(QGraphicsPathItem):
                 if kinds[j] == 't' and not self._anchor_exits_outward(
                         p2, p1, target_rect):
                     continue
-                if not self._segment_clear(
-                        p1, p2, source_rect, target_rect, obstacles,
-                        connection_segments):
+                if not self._fast_generic_edge_clear(
+                        p1, p2, rect_data, prepared_segments):
                     continue
                 weight = math.hypot(p2.x() - p1.x(), p2.y() - p1.y()) + 0.001
                 dir_ij = direction_bucket(p1, p2)
@@ -1068,12 +1339,257 @@ class SmartConnection(QGraphicsPathItem):
                         add_y(y)
         return xs, ys
 
+    @classmethod
+    def _quick_orthogonal_route(cls, source_candidates, target_candidates,
+                                source_rect, target_rect, rect_data,
+                                prepared_segments):
+        """Tenta rotas ortogonais simples (retas, L ou Z) antes do A*.
+
+        A grande maioria das conexões tem um trajeto óbvio de 0 a 2 curvas;
+        resolvê-lo numericamente evita construir e explorar a grade do A*.
+        """
+        def prepare(raw_points):
+            pts = cls._simplify_polyline(
+                [QPointF(p) for p in raw_points])
+            if len(pts) < 2:
+                return None
+            if not cls._anchor_exits_outward(
+                    pts[0], pts[1], source_rect):
+                return None
+            if not cls._anchor_exits_outward(
+                    pts[-1], pts[-2], target_rect):
+                return None
+            for a, b in zip(pts, pts[1:]):
+                if (abs(a.x() - b.x()) > 1e-9 and
+                        abs(a.y() - b.y()) > 1e-9):
+                    return None
+                if not cls._fast_orthogonal_edge_clear(
+                        a, b, rect_data, prepared_segments):
+                    return None
+            return pts
+
+        pairs = []
+        for source_point, source_pen in source_candidates:
+            for target_point, target_pen in target_candidates:
+                cost = (source_pen + target_pen +
+                        abs(target_point.x() - source_point.x()) +
+                        abs(target_point.y() - source_point.y()))
+                pairs.append((cost, source_point, target_point))
+        pairs.sort(key=lambda entry: entry[0])
+
+        # 1) Segmento reto alinhado horizontal/verticalmente.
+        for _, start, end in pairs:
+            if (abs(start.x() - end.x()) < 1e-9 or
+                    abs(start.y() - end.y()) < 1e-9):
+                pts = prepare([start, end])
+                if pts:
+                    return pts
+
+        # 2) Caminho em L (uma curva).
+        for _, start, end in pairs:
+            for corner in (QPointF(end.x(), start.y()),
+                           QPointF(start.x(), end.y())):
+                pts = prepare([start, corner, end])
+                if pts:
+                    return pts
+
+        # 3) Caminho em Z (duas curvas), horizontal ou vertical, incluindo
+        # desvios por fora das âncoras (necessário quando as duas âncoras
+        # apontam para o mesmo lado, por exemplo topo com topo).
+        detour = cls.ROUTE_MARGIN + cls.LINE_CLEARANCE + 4.0
+        for _, start, end in pairs:
+            if abs(start.y() - end.y()) >= 1e-9:
+                mid_xs = (
+                    (start.x() + end.x()) / 2.0,
+                    min(start.x(), end.x()) - detour,
+                    max(start.x(), end.x()) + detour,
+                )
+                for mid_x in mid_xs:
+                    pts = prepare([
+                        start,
+                        QPointF(mid_x, start.y()),
+                        QPointF(mid_x, end.y()),
+                        end,
+                    ])
+                    if pts:
+                        return pts
+            if abs(start.x() - end.x()) >= 1e-9:
+                mid_ys = (
+                    (start.y() + end.y()) / 2.0,
+                    min(start.y(), end.y()) - detour,
+                    max(start.y(), end.y()) + detour,
+                )
+                for mid_y in mid_ys:
+                    pts = prepare([
+                        start,
+                        QPointF(start.x(), mid_y),
+                        QPointF(end.x(), mid_y),
+                        end,
+                    ])
+                    if pts:
+                        return pts
+        return None
+
+    @staticmethod
+    def _anchor_blocked_by_rects(anchor, rects):
+        """True se a âncora está estritamente dentro de algum obstáculo."""
+        x = anchor.x()
+        y = anchor.y()
+        for rect in rects:
+            if (rect.left() + 1e-6 < x < rect.right() - 1e-6 and
+                    rect.top() + 1e-6 < y < rect.bottom() - 1e-6):
+                return True
+        return False
+
+    def _compute_orthogonal_fallback_route(self, source_rect, target_rect):
+        """Rota ortogonal de emergência quando não há caminho totalmente livre.
+
+        Escolhe, entre caminhos em L/Z formados pelas âncoras, o que menos
+        colide com objetos/outras linhas. Garante que o estilo ortogonal nunca
+        degrade para uma linha diagonal.
+        """
+        source_candidates = self._anchor_candidates(source_rect)
+        target_candidates = self._anchor_candidates(target_rect)
+        obstacles = self._collect_obstacle_rects(None, self.ROUTE_MARGIN)
+        conn_segs, _ = self._collect_connection_data(None)
+        rect_data = [
+            (rect.left(), rect.top(), rect.right(), rect.bottom())
+            for rect in obstacles
+        ]
+        rect_data.append((source_rect.left(), source_rect.top(),
+                          source_rect.right(), source_rect.bottom()))
+        rect_data.append((target_rect.left(), target_rect.top(),
+                          target_rect.right(), target_rect.bottom()))
+        prepared_segments = self._prepare_fast_segments(conn_segs)
+
+        def blocked_edge(a, b):
+            if (abs(a.x() - b.x()) < 1e-9 and
+                    abs(a.y() - b.y()) < 1e-9):
+                return 1
+            return 0 if self._fast_orthogonal_edge_clear(
+                a, b, rect_data, prepared_segments) else 1
+
+        def score(raw_points):
+            pts = self._simplify_polyline(
+                [QPointF(p) for p in raw_points])
+            if len(pts) < 2:
+                return None
+            if not self._anchor_exits_outward(
+                    pts[0], pts[1], source_rect):
+                return None
+            if not self._anchor_exits_outward(
+                    pts[-1], pts[-2], target_rect):
+                return None
+            blocked = 0
+            length = 0.0
+            for a, b in zip(pts, pts[1:]):
+                if (abs(a.x() - b.x()) > 1e-9 and
+                        abs(a.y() - b.y()) > 1e-9):
+                    return None
+                blocked += blocked_edge(a, b)
+                length += abs(b.x() - a.x()) + abs(b.y() - a.y())
+            bends = max(0, len(pts) - 2)
+            total = blocked * 100000.0 + bends * self.BEND_PENALTY + length
+            return total, pts
+
+        # Avalia primeiro os pares mais próximos (e âncoras principais antes
+        # das extras); isso mantém o custo do fallback baixo mesmo em mapas
+        # com muitos objetos.
+        pairs = []
+        for start, start_pen in source_candidates:
+            for end, end_pen in target_candidates:
+                cost = (start_pen + end_pen +
+                        abs(end.x() - start.x()) + abs(end.y() - start.y()))
+                pairs.append((cost, start, end, start_pen, end_pen))
+        pairs.sort(key=lambda entry: entry[0])
+
+        best = None
+        detour = self.ROUTE_MARGIN + self.LINE_CLEARANCE + 4.0
+        for _, start, end, start_pen, end_pen in pairs[:24]:
+            raw_candidates = [
+                [start, end],
+                [start, QPointF(end.x(), start.y()), end],
+                [start, QPointF(start.x(), end.y()), end],
+            ]
+            if abs(start.y() - end.y()) > 1e-9:
+                for mid_x in (
+                    (start.x() + end.x()) / 2.0,
+                    min(start.x(), end.x()) - detour,
+                    max(start.x(), end.x()) + detour,
+                ):
+                    raw_candidates.append([
+                        start,
+                        QPointF(mid_x, start.y()),
+                        QPointF(mid_x, end.y()),
+                        end,
+                    ])
+            if abs(start.x() - end.x()) > 1e-9:
+                for mid_y in (
+                    (start.y() + end.y()) / 2.0,
+                    min(start.y(), end.y()) - detour,
+                    max(start.y(), end.y()) + detour,
+                ):
+                    raw_candidates.append([
+                        start,
+                        QPointF(start.x(), mid_y),
+                        QPointF(end.x(), mid_y),
+                        end,
+                    ])
+            for raw in raw_candidates:
+                result = score(raw)
+                if result is None:
+                    continue
+                total = result[0] + start_pen + end_pen
+                if best is None or total < best[0] - 1e-6:
+                    best = (total, result[1])
+        if best is not None:
+            return best[1]
+
+        # Último recurso garantido: L simples entre as âncoras voltadas uma
+        # para a outra (sempre ortogonal).
+        sc = source_rect.center()
+        tc = target_rect.center()
+        if abs(tc.x() - sc.x()) >= abs(tc.y() - sc.y()):
+            start = QPointF(
+                source_rect.right() if tc.x() >= sc.x()
+                else source_rect.left(), sc.y())
+            end = QPointF(
+                target_rect.left() if tc.x() >= sc.x()
+                else target_rect.right(), tc.y())
+        else:
+            start = QPointF(
+                sc.x(), source_rect.bottom() if tc.y() >= sc.y()
+                else source_rect.top())
+            end = QPointF(
+                tc.x(), target_rect.top() if tc.y() >= sc.y()
+                else target_rect.bottom())
+        if abs(start.x() - end.x()) < 1e-6 or abs(start.y() - end.y()) < 1e-6:
+            return [start, end]
+        return [
+            start,
+            QPointF(end.x(), start.y()),
+            end,
+        ]
+
     def _compute_orthogonal_route(self, source_rect, target_rect):
         """Menor caminho ortogonal livre, com preferência por menos curvas."""
         margin = self.ROUTE_MARGIN
         src_candidates = self._anchor_candidates(source_rect)
         tgt_candidates = self._anchor_candidates(target_rect)
         base_bounds = source_rect.united(target_rect)
+
+        # Se todos os pontos de encosto de um dos lados estiverem dentro de
+        # outro objeto (objetos sobrepostos, por exemplo), não existe rota
+        # ortogonal livre: evita explorar a grade inteira do A* à toa.
+        all_obstacles = self._collect_obstacle_rects(None, margin)
+        if not any(not self._anchor_blocked_by_rects(p, all_obstacles)
+                   for p, _ in src_candidates):
+            return None
+        if not any(not self._anchor_blocked_by_rects(p, all_obstacles)
+                   for p, _ in tgt_candidates):
+            return None
+
+        budget = [self.ORTH_TOTAL_EXPANSIONS]
 
         def attempt(bounds, obstacles, conn_segs, conn_polys):
             # Mantém a precisão original das âncoras/bordas: arredondar podia
@@ -1099,6 +1615,15 @@ class SmartConnection(QGraphicsPathItem):
                 conn_polys, bounds)
             xs.update(barrier_xs)
             ys.update(barrier_ys)
+            # Coordenadas logo fora das bordas dos próprios objetos ligados.
+            # Sem elas a grade não tinha como sair de uma âncora para fora e
+            # contornar o outro objeto (ex.: topo -> topo).
+            detour = self.CONNECTION_OFFSET
+            for rect in (source_rect, target_rect):
+                xs.add(rnd(rect.left() - detour))
+                xs.add(rnd(rect.right() + detour))
+                ys.add(rnd(rect.top() - detour))
+                ys.add(rnd(rect.bottom() + detour))
 
             xs = sorted(xs)
             ys = sorted(ys)
@@ -1118,6 +1643,12 @@ class SmartConnection(QGraphicsPathItem):
             rect_data.append((target_rect.left(), target_rect.top(),
                               target_rect.right(), target_rect.bottom()))
             prepared_segments = self._prepare_fast_segments(conn_segs)
+
+            quick = self._quick_orthogonal_route(
+                src_candidates, tgt_candidates, source_rect, target_rect,
+                rect_data, prepared_segments)
+            if quick:
+                return quick
 
             anchor_points = set()
             start_pen = {}
@@ -1199,9 +1730,10 @@ class SmartConnection(QGraphicsPathItem):
             expanded = 0
             max_expansions = self.ORTH_MAX_EXPANSIONS
             while heap:
-                if expanded >= max_expansions:
+                if (expanded >= max_expansions or budget[0] <= 0):
                     return None
                 expanded += 1
+                budget[0] -= 1
                 f, _, state = heapq.heappop(heap)
                 current_g = g_score.get(state)
                 if current_g is None:
