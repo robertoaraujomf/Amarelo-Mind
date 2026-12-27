@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QToolBar, QFileDialog, QFrame, QFontDialog, QColorDialog,
     QMessageBox, QGraphicsTextItem, QDialog, QInputDialog,
     QVBoxLayout, QHBoxLayout, QListWidget, QPushButton, QLabel,
-    QCheckBox, QDoubleSpinBox, QFormLayout
+    QCheckBox, QDoubleSpinBox, QFormLayout, QToolButton
 )
 from PySide6.QtCore import (
     Qt, QSize, QPointF, QRectF, QTimer, QMimeData, QBuffer, QIODevice,
@@ -1384,6 +1384,9 @@ class AmareloMainWindow(QMainWindow):
 
         self.setWindowTitle("Amarelo Mind")
         self.setWindowIcon(IconManager.load_icon("Arquivos.png"))
+        # Evita que o menu de contexto padrão da janela (alternar barras)
+        # apareça ao clicar com o botão direito nos botões da barra de menus.
+        self.setContextMenuPolicy(Qt.NoContextMenu)
 
         self.undo_stack = QUndoStack(self)
         self.current_file = None
@@ -1900,6 +1903,10 @@ class AmareloMainWindow(QMainWindow):
 
         # Botão Sobre
         make_action("Sobre.png", "Sobre o App", self.show_about_dialog)
+
+        # Nenhum botão da barra de menus deve abrir menu de contexto.
+        for button in tb.findChildren(QToolButton):
+            button.setContextMenuPolicy(Qt.NoContextMenu)
 
     # --------------------------------------------------
     # HIDE MODE
@@ -3068,6 +3075,8 @@ class AmareloMainWindow(QMainWindow):
         cursor.setCharFormat(QTextCharFormat())
         cursor.insertText(text)
         text_item.setTextCursor(cursor)
+        if hasattr(text_item, "_clear_text_highlight"):
+            text_item._clear_text_highlight()
         new_html = node.text.toHtml()
         self.undo_stack.push(PasteTextCommand(
             node, old_html, new_html, "Colar texto"))
@@ -4127,7 +4136,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.19</b></p>
+<p><b>Versão 1.6.20</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 

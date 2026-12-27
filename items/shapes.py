@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QRectF, QPointF, QObject, Signal
 from PySide6.QtGui import (
     QColor, QBrush, QLinearGradient, QFont, QPen, QPainter, QPainterPath,
-    QTextCursor, QTextOption
+    QTextCursor, QTextCharFormat, QTextOption, QKeySequence
 )
 from .node_styles import NODE_COLORS, NODE_STATE
 
@@ -38,8 +38,10 @@ class SelectionAwareTextItem(QGraphicsTextItem):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._last_has_selection = False
+        self._sanitizing_highlight = False
         # Conectar ao documento para detectar mudanças
         self.document().contentsChanged.connect(self._check_selection)
+        self.document().contentsChanged.connect(self._clear_text_highlight)
     
     def _check_selection(self):
         """Verifica se há seleção e emite sinal se mudou"""
@@ -48,6 +50,55 @@ class SelectionAwareTextItem(QGraphicsTextItem):
             self._last_has_selection = has_sel
             self.selectionChanged.emit(has_sel)
     
+    def _clear_text_highlight(self):
+        """Mantém o realce (fundo) do texto sempre transparente.
+
+        Conteúdos vindos da área de transferência (rich text/HTML) podem
+        carregar cor de realce. Removemos apenas o fundo dos trechos que o
+        possuem, preservando fonte e cor do texto.
+        """
+        if self._sanitizing_highlight:
+            return
+        self._sanitizing_highlight = True
+        try:
+            doc = self.document()
+            ranges = []
+            block = doc.begin()
+            while block.isValid():
+                it = block.begin()
+                while not it.atEnd():
+                    frag = it.fragment()
+                    if frag.isValid():
+                        fmt = frag.charFormat()
+                        bg = fmt.background()
+                        if bg.style() != Qt.NoBrush and bg.color().alpha() != 0:
+                            clean = QTextCharFormat(fmt)
+                            clean.clearBackground()
+                            ranges.append((frag.position(), frag.length(), clean))
+                    it += 1
+                block = block.next()
+
+            for pos, length, clean in ranges:
+                cursor = QTextCursor(doc)
+                cursor.setPosition(pos)
+                cursor.setPosition(pos + length, QTextCursor.KeepAnchor)
+                cursor.setCharFormat(clean)
+        finally:
+            self._sanitizing_highlight = False
+
+    def _paste_plain_text(self):
+        """Cola somente o texto simples, sem trazer realce do clipboard."""
+        clipboard = QApplication.clipboard()
+        text = clipboard.text() if clipboard else ""
+        if not text:
+            return
+        cursor = self.textCursor()
+        fmt = QTextCharFormat(cursor.charFormat())
+        fmt.clearBackground()
+        cursor.insertText(text, fmt)
+        self.setTextCursor(cursor)
+        self._clear_text_highlight()
+
     def mouseMoveEvent(self, event):
         """Detecta movimentos de mouse para seleção de texto"""
         super().mouseMoveEvent(event)
@@ -65,6 +116,12 @@ class SelectionAwareTextItem(QGraphicsTextItem):
     
     def keyPressEvent(self, event):
         """Trata eventos de teclado especiais como TAB"""
+        if event.matches(QKeySequence.StandardKey.Paste) or (
+                event.key() == Qt.Key_Insert and
+                event.modifiers() & Qt.ShiftModifier):
+            self._paste_plain_text()
+            event.accept()
+            return
         if event.key() == Qt.Key_Tab:
             # Insere tabulação literal sem afetar o tamanho indevidamente
             cursor = self.textCursor()
