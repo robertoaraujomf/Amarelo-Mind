@@ -1,5 +1,7 @@
 import json
 import os
+import struct
+import zlib
 from typing import Dict, List, Any
 from PySide6.QtGui import QColor
 
@@ -12,7 +14,10 @@ class PersistenceManager:
     FILE_EXTENSION = ".amind"
     FILE_VERSION = "1.0"
     CLIPBOARD_MIME = "application/x-amarelo-mind+json"
-    
+    PNG_METADATA_KEY = "AmareloMind"
+    PNG_MAP_FORMAT = "amarelo-mind-png"
+    PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
     def __init__(self, scene=None):
         self.scene = scene
         self.nodes_map = {}  # Mapeia IDs de objetos para referência
@@ -90,6 +95,38 @@ class PersistenceManager:
             "connections": connections_data,
         }
 
+    def scene_to_data(self, scene, connection_style=None) -> Dict[str, Any]:
+        """Monta o dicionário JSON completo da cena (formato .amind)."""
+        from items.shapes import StyledNode
+        from core.connection import SmartConnection
+
+        data = {
+            "version": self.FILE_VERSION,
+            "connection_style": (connection_style or
+                                 DEFAULT_CONNECTION_STYLE),
+            "nodes": [],
+            "connections": []
+        }
+
+        for item in scene.items():
+            if isinstance(item, StyledNode):
+                data["nodes"].append(self._node_to_data(item))
+
+        for item in scene.items():
+            if isinstance(item, SmartConnection):
+                try:
+                    data["connections"].append({
+                        "source_id": id(item.source),
+                        "target_id": id(item.target),
+                        "style": getattr(
+                            item, "style_mode",
+                            DEFAULT_CONNECTION_STYLE),
+                    })
+                except Exception:
+                    pass  # Ignora conexões órfãs
+
+        return data
+
     def save_to_file(self, file_path: str, scene, connection_style=None) -> bool:
         """
         Varre a cena e salva todos os dados em formato JSON
@@ -103,43 +140,11 @@ class PersistenceManager:
             bool: True se salvo com sucesso
         """
         try:
-            from items.shapes import StyledNode
-            from core.connection import SmartConnection
-            
             if not file_path.endswith(self.FILE_EXTENSION):
                 file_path += self.FILE_EXTENSION
-            
-            data = {
-                "version": self.FILE_VERSION,
-                "connection_style": (connection_style or
-                                     DEFAULT_CONNECTION_STYLE),
-                "nodes": [],
-                "connections": []
-            }
-            
-            nodes_by_id = {}
-            
-            # Separar itens para salvar na ordem correta
-            for item in scene.items():
-                if isinstance(item, StyledNode):
-                    node_id = id(item)
-                    node_data = self._node_to_data(item)
-                    data["nodes"].append(node_data)
-                    nodes_by_id[node_id] = node_data
-                
-                elif isinstance(item, SmartConnection):
-                    try:
-                        conn_data = {
-                            "source_id": id(item.source),
-                            "target_id": id(item.target),
-                            "style": getattr(
-                                item, "style_mode",
-                                DEFAULT_CONNECTION_STYLE),
-                        }
-                        data["connections"].append(conn_data)
-                    except:
-                        pass  # Ignora conexões órfãs
-            
+
+            data = self.scene_to_data(scene, connection_style)
+
             # Criar diretório se não existir
             os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
             
@@ -150,6 +155,153 @@ class PersistenceManager:
         except Exception as e:
             print(f"Erro ao salvar projeto: {e}")
             return False
+
+    @staticmethod
+    def _make_png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+        """Monta um chunk PNG válido (tamanho + tipo + dados + CRC)."""
+        crc = zlib.crc32(chunk_type)
+        crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+        return (struct.pack(">I", len(data)) + chunk_type + data +
+                struct.pack(">I", crc))
+
+    def write_png_metadata(self, file_path: str, data,
+                           key: str = PNG_METADATA_KEY):
+        """Incorpora os dados do mapa no PNG exportado (chunk tEXt)."""
+        payload = json.dumps({
+            "format": self.PNG_MAP_FORMAT,
+            "version": self.FILE_VERSION,
+            "map": data,
+        }, ensure_ascii=True, separators=(",", ":"))
+        encoded_key = key.encode("latin-1")
+        chunk_data = encoded_key + b"\x00" + payload.encode("ascii")
+
+        with open(file_path, "rb") as f:
+            raw = f.read()
+        if not raw.startswith(self.PNG_SIGNATURE):
+            raise ValueError("Arquivo não é um PNG válido")
+
+        result = bytearray(self.PNG_SIGNATURE)
+        offset = len(self.PNG_SIGNATURE)
+        inserted = False
+        while offset < len(raw):
+            if offset + 12 > len(raw):
+                raise ValueError("PNG truncado")
+            length = struct.unpack(">I", raw[offset:offset + 4])[0]
+            chunk_type = raw[offset + 4:offset + 8]
+            end = offset + 12 + length
+            if end > len(raw):
+                raise ValueError("PNG truncado")
+            chunk = raw[offset:end]
+
+            if chunk_type == b"tEXt":
+                old_data = raw[offset + 8:offset + 8 + length]
+                old_key = old_data.split(b"\x00", 1)[0]
+                if old_key == encoded_key:
+                    offset = end
+                    continue
+
+            if chunk_type == b"IEND" and not inserted:
+                result.extend(self._make_png_chunk(b"tEXt", chunk_data))
+                inserted = True
+            result.extend(chunk)
+            offset = end
+
+        if not inserted:
+            raise ValueError("PNG sem chunk IEND")
+
+        with open(file_path, "wb") as f:
+            f.write(result)
+
+    def read_png_metadata(self, file_path: str,
+                          key: str = PNG_METADATA_KEY):
+        """Lê o valor de um chunk de texto do PNG; None se inexistente."""
+        try:
+            with open(file_path, "rb") as f:
+                raw = f.read()
+        except Exception:
+            return None
+        if not raw.startswith(self.PNG_SIGNATURE):
+            return None
+
+        target = key.encode("latin-1")
+        offset = len(self.PNG_SIGNATURE)
+        while offset + 12 <= len(raw):
+            length = struct.unpack(">I", raw[offset:offset + 4])[0]
+            chunk_type = raw[offset + 4:offset + 8]
+            end = offset + 12 + length
+            if end > len(raw):
+                return None
+            chunk_data = raw[offset + 8:offset + 8 + length]
+
+            if chunk_type == b"tEXt":
+                if b"\x00" in chunk_data:
+                    name, value = chunk_data.split(b"\x00", 1)
+                    if name == target:
+                        try:
+                            return value.decode("utf-8")
+                        except UnicodeDecodeError:
+                            return value.decode("latin-1")
+            elif chunk_type == b"zTXt":
+                if b"\x00" in chunk_data:
+                    name, rest = chunk_data.split(b"\x00", 1)
+                    if name == target and len(rest) > 1 and rest[0] == 0:
+                        try:
+                            return zlib.decompress(rest[1:]).decode("latin-1")
+                        except Exception:
+                            return None
+            elif chunk_type == b"iTXt":
+                if b"\x00" in chunk_data:
+                    name, rest = chunk_data.split(b"\x00", 1)
+                    if name == target and len(rest) >= 2:
+                        comp_flag = rest[0]
+                        rest2 = rest[2:]
+                        if b"\x00" in rest2:
+                            _lang, rest3 = rest2.split(b"\x00", 1)
+                            if b"\x00" in rest3:
+                                _translated, value = rest3.split(b"\x00", 1)
+                                try:
+                                    if comp_flag == 1:
+                                        value = zlib.decompress(value)
+                                    return value.decode("utf-8")
+                                except Exception:
+                                    return None
+
+            if chunk_type == b"IEND":
+                break
+            offset = end
+        return None
+
+    def read_map_data_from_image(self, file_path: str):
+        """Recupera os dados de um mapa embutidos num PNG exportado."""
+        text = self.read_png_metadata(file_path)
+        if not text:
+            return None
+        try:
+            payload = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("format") != self.PNG_MAP_FORMAT:
+            return None
+        if str(payload.get("version", "")) != self.FILE_VERSION:
+            return None
+        data = payload.get("map")
+        if not isinstance(data, dict):
+            return None
+        nodes = data.get("nodes")
+        connections = data.get("connections")
+        if not isinstance(nodes, list) or not isinstance(connections, list):
+            return None
+        if not nodes:
+            return None
+        for node in nodes:
+            if not isinstance(node, dict) or "x" not in node or "y" not in node:
+                return None
+        for conn in connections:
+            if not isinstance(conn, dict):
+                return None
+        return data
     
     def _build_node(self, node_data):
         """Cria um StyledNode a partir dos dados do arquivo (sem adicionar à cena)."""

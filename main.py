@@ -1432,6 +1432,7 @@ class AmareloMainWindow(QMainWindow):
             "Novo": "Ctrl+N",
             "Abrir": "Ctrl+A",
             "Salvar": "Ctrl+S",
+            "Importar": "",
             "Exportar": "",
             "Desfazer": "Ctrl+Z",
             "Refazer": "Ctrl+R",
@@ -1846,6 +1847,7 @@ class AmareloMainWindow(QMainWindow):
         # Save button - autosave always on after file is created
         self.act_save = make_action("Salvar.png", "Salvar alterações", self.save_project, "Salvar")
         
+        self.act_import = make_action("Importar.png", "Importar mapa mental de imagem", self.import_image, "Importar")
         self.act_export = make_action("Exportar.png", "Exportar como imagem", self.export_png, "Exportar")
         self.act_print = make_action("imprimir.png", "Imprimir", self.print_map, None)
 
@@ -3545,7 +3547,89 @@ class AmareloMainWindow(QMainWindow):
 
         if not path.lower().endswith(".png"):
             path += ".png"
-        image.save(path)
+        if not image.save(path, "PNG"):
+            QMessageBox.critical(self, "Erro", "Não foi possível salvar a imagem.")
+            return
+        try:
+            map_data = self.persistence.scene_to_data(
+                self.scene, self.connection_style)
+            self.persistence.write_png_metadata(path, map_data)
+        except Exception as e:
+            QMessageBox.warning(
+                self, "Aviso",
+                "A imagem foi salva, mas não foi possível incluir os dados "
+                f"do mapa mental nela:\n{e}")
+
+    def _apply_imported_map(self, window, data):
+        """Reconstrói o mapa importado como objetos editáveis na janela."""
+        try:
+            nodes_map, connections = window.persistence.import_from_data(
+                data, connection_style=window.connection_style)
+        except Exception:
+            nodes_map, connections = None, None
+        if not nodes_map:
+            return False
+
+        window.scene.clear()
+        window.undo_stack.clear()
+        for node in nodes_map.values():
+            window.scene.addItem(node)
+        for conn in connections:
+            window.scene.addItem(conn)
+            conn.update_path()
+
+        window._connect_text_signals()
+        window._update_custom_colors_from_scene()
+        window.autosave_enabled = False
+        window.current_file = None
+        window._update_window_title()
+        window.scene.clearSelection()
+        window.update_button_states()
+        rect = window.scene.itemsBoundingRect()
+        if not rect.isEmpty():
+            window.view.centerOn(rect.center())
+        return True
+
+    def import_image(self):
+        """Recupera um mapa mental editável a partir de uma imagem exportada."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Importar mapa mental de imagem", "",
+            "Imagens (*.png *.jpg *.jpeg *.bmp *.gif *.webp);;"
+            "PNG (*.png);;Todos (*.*)"
+        )
+        if not path:
+            return
+
+        data = self.persistence.read_map_data_from_image(path)
+        if not data:
+            QMessageBox.critical(
+                self, "Erro ao importar",
+                "A imagem selecionada não é de um mapa mental compatível "
+                "com o Amarelo Mind."
+            )
+            return
+
+        target = self
+        if self.scene.items():
+            target = AmareloMainWindow()
+            if not hasattr(self, "_opened_windows"):
+                self._opened_windows = []
+            self._opened_windows.append(target)
+
+        if not self._apply_imported_map(target, data):
+            if target is not self:
+                target.close()
+            QMessageBox.critical(
+                self, "Erro ao importar",
+                "A imagem selecionada não é de um mapa mental compatível "
+                "com o Amarelo Mind."
+            )
+            return
+
+        if target is not self:
+            target.show()
+        target.statusBar().showMessage(
+            "Mapa mental importado da imagem.", 5000)
 
     def show_search_dialog(self):
         """Abre diálogo de pesquisa e busca no arquivo atual"""
@@ -3713,7 +3797,7 @@ class AmareloMainWindow(QMainWindow):
         from PySide6.QtCore import Qt, QEvent, QObject
         
         all_buttons = [
-            "Novo", "Abrir", "Salvar", "Exportar",
+            "Novo", "Abrir", "Salvar", "Importar", "Exportar",
             "Desfazer", "Refazer",
             "Copiar", "Colar",
             "Adicionar", "Título", "Conectar", "Linhas", "Ocultar", "Excluir",
@@ -3893,6 +3977,11 @@ class AmareloMainWindow(QMainWindow):
             self.act_save.setShortcut(self.custom_shortcuts.get("Salvar", ""))
             self.act_save.setToolTip(f"Salvar ({self.custom_shortcuts.get('Salvar', '')})")
             
+            if hasattr(self, 'act_import'):
+                self.act_import.setShortcut(self.custom_shortcuts.get("Importar", ""))
+                self.act_import.setToolTip(
+                    f"Importar mapa mental de imagem ({self.custom_shortcuts.get('Importar', '')})")
+
             if hasattr(self, 'act_export'):
                 self.act_export.setShortcut(self.custom_shortcuts.get("Exportar", ""))
             
@@ -4103,6 +4192,7 @@ class AmareloMainWindow(QMainWindow):
 <ul>
 <li>Use <b>Salvar</b> para salvar seu trabalho</li>
 <li>Use <b>Exportar</b> para exportar como imagem PNG</li>
+<li>Use <b>Importar</b> para recuperar um mapa editável a partir de uma imagem PNG exportada</li>
 </ul>
 """
         
@@ -4136,7 +4226,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.20</b></p>
+<p><b>Versão 1.6.21</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 
