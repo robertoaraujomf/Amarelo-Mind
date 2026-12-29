@@ -39,9 +39,86 @@ class SelectionAwareTextItem(QGraphicsTextItem):
         super().__init__(parent)
         self._last_has_selection = False
         self._sanitizing_highlight = False
+        self._search_highlight = ""
         # Conectar ao documento para detectar mudanças
         self.document().contentsChanged.connect(self._check_selection)
         self.document().contentsChanged.connect(self._clear_text_highlight)
+
+    def set_search_highlight(self, text):
+        """Define o termo realçado temporariamente (busca); vazio limpa o realce."""
+        text = text or ""
+        if text == self._search_highlight:
+            return
+        self._search_highlight = text
+        self.update()
+
+    def _search_highlight_rects(self):
+        query = self._search_highlight
+        if not query:
+            return []
+        doc = self.document()
+        rects = []
+        pos = 0
+        while True:
+            found = doc.find(query, pos)
+            if found.isNull():
+                break
+            start = found.selectionStart()
+            end = found.selectionEnd()
+            if end <= start:
+                break
+            rects.extend(self._text_range_rects(doc, start, end))
+            pos = end
+        return rects
+
+    def _text_range_rects(self, doc, start, end):
+        rects = []
+        block = doc.findBlock(start)
+        doc_layout = doc.documentLayout()
+        while block.isValid() and block.position() < end:
+            block_pos = block.position()
+            block_end = block_pos + max(0, block.length() - 1)
+            seg_start = max(start, block_pos)
+            seg_end = min(end, block_end)
+            if seg_start < seg_end:
+                layout = block.layout()
+                if layout is not None:
+                    block_rect = doc_layout.blockBoundingRect(block)
+                    for i in range(layout.lineCount()):
+                        line = layout.lineAt(i)
+                        line_start = block_pos + line.textStart()
+                        line_end = line_start + line.textLength()
+                        s = max(seg_start, line_start)
+                        e = min(seg_end, line_end)
+                        if s < e:
+                            # QTextLine.cursorToX espera posição relativa ao bloco.
+                            x1, _ = line.cursorToX(s - block_pos)
+                            x2, _ = line.cursorToX(e - block_pos)
+                            if x2 < x1:
+                                x1, x2 = x2, x1
+                            if x2 - x1 > 0.5:
+                                y = block_rect.top() + line.y()
+                                rects.append(QRectF(
+                                    block_rect.left() + x1,
+                                    y + 1.0,
+                                    x2 - x1,
+                                    max(1.0, line.height() - 2.0)
+                                ))
+            block = block.next()
+        return rects
+
+    def paint(self, painter, option, widget=None):
+        if self._search_highlight:
+            rects = self._search_highlight_rects()
+            if rects:
+                painter.save()
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                painter.setBrush(QColor(255, 110, 0, 115))
+                painter.setPen(QPen(QColor(255, 145, 0, 235), 1.0))
+                for rect in rects:
+                    painter.drawRoundedRect(rect, 2.0, 2.0)
+                painter.restore()
+        super().paint(painter, option, widget)
     
     def _check_selection(self):
         """Verifica se há seleção e emite sinal se mudou"""

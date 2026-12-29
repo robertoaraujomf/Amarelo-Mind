@@ -128,6 +128,14 @@ View → Estatísticas (se disponível)
 ```
 Mostra contagem por tipo, total de nós, etc.
 
+### Procurar e substituir
+- A janela **Procurar** (`Ctrl+F`) realça temporariamente **todas** as
+  ocorrências do termo nos nós do mapa enquanto estiver aberta; ao fechá-la, o
+  realce é removido.
+- Informe o texto em **Substituir por** e use **Substituir por** para trocar a
+  ocorrência atual ou **Substituir todos** para trocar todas de uma vez. As
+  substituições podem ser desfeitas com `Ctrl+Z`.
+
 ## 💾 Salvando e Carregando
 
 ### Formato .amr (Recomendado)

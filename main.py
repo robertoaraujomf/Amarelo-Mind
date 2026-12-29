@@ -3749,92 +3749,154 @@ class AmareloMainWindow(QMainWindow):
         target.statusBar().showMessage(
             "Mapa mental importado da imagem.", 5000)
 
+    def set_search_highlight(self, text):
+        """Realça temporariamente o termo procurado nos nós do mapa."""
+        try:
+            scene = self.scene if hasattr(self, "scene") else None
+            if scene is None:
+                return
+            items = scene.items()
+        except RuntimeError:
+            return
+        for item in items:
+            if isinstance(item, StyledNode):
+                try:
+                    item.text.set_search_highlight(text)
+                except RuntimeError:
+                    pass
+
     def show_search_dialog(self):
-        """Abre diálogo de pesquisa e busca no arquivo atual"""
+        """Abre janela de procura/substituição e realça os termos encontrados"""
         from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLineEdit, QPushButton, QLabel, QListWidget, QListWidgetItem
         from PySide6.QtCore import Qt
-        
+
         dialog = QDialog(self)
         dialog.setWindowTitle("Procurar")
         dialog.setMinimumWidth(400)
-        
+
         layout = QVBoxLayout()
-        
+
         # Campo de pesquisa
         search_label = QLabel("Digite o texto para procurar:")
         layout.addWidget(search_label)
-        
+
         search_input = QLineEdit()
         search_input.setPlaceholderText("Procurar...")
         layout.addWidget(search_input)
-        
+
         # Botão procurar
         search_btn = QPushButton("Procurar")
         layout.addWidget(search_btn)
-        
+
+        # Substituição
+        replace_label = QLabel("Substituir por:")
+        layout.addWidget(replace_label)
+
+        replace_input = QLineEdit()
+        replace_input.setPlaceholderText("Substituir por...")
+        layout.addWidget(replace_input)
+
+        replace_layout = QHBoxLayout()
+        replace_btn = QPushButton("Substituir por")
+        replace_all_btn = QPushButton("Substituir todos")
+        replace_layout.addWidget(replace_btn)
+        replace_layout.addWidget(replace_all_btn)
+        layout.addLayout(replace_layout)
+
         # Lista de resultados
         results_label = QLabel("Resultados:")
         layout.addWidget(results_label)
-        
+
         results_list = QListWidget()
         layout.addWidget(results_list)
-        
+
         # Contador de resultados
         counter_label = QLabel("0 de 0 resultados")
         layout.addWidget(counter_label)
-        
+
         # Botões de navegação
         nav_layout = QHBoxLayout()
         prev_btn = QPushButton("◀ Anterior")
         prev_btn.setEnabled(False)
         nav_layout.addWidget(prev_btn)
-        
+
         next_btn = QPushButton("Próximo ▶")
         next_btn.setEnabled(False)
         nav_layout.addWidget(next_btn)
-        
+
         layout.addLayout(nav_layout)
-        
+
         dialog.setLayout(layout)
-        
+
         # Variáveis para controle
         search_results = []
         current_index = -1
-        
+
+        def replace_in_node(item, query, replacement, replace_all):
+            """Substitui ocorrências mantendo a formatação do texto do nó."""
+            doc = item.text.document()
+            old_html = item.text.toHtml()
+            old_font = QFont(item.text.font())
+            count = 0
+            pos = 0
+            while True:
+                found = doc.find(query, pos)
+                if found.isNull():
+                    break
+                found.insertText(replacement)
+                count += 1
+                pos = found.position()
+                if not replace_all:
+                    break
+            if count == 0:
+                return None
+            new_html = item.text.toHtml()
+            # Desfaz a alteração direta; o comando de undo aplica o resultado.
+            item.text.setHtml(old_html)
+            item.text.setFont(old_font)
+            item.refresh_after_font_change()
+            return count, old_html, new_html, old_font
+
         # Função de busca
-        def do_search():
+        def do_search(preserve_item=None, preserve_index=None):
             nonlocal search_results, current_index
             results_list.clear()
-            search_results.clear()
+            search_results = []
             current_index = -1
-            
-            search_text = search_input.text().lower()
-            
+
+            search_text = search_input.text()
+            self.set_search_highlight(search_text)
+
             if not search_text:
                 counter_label.setText("0 de 0 resultados")
                 prev_btn.setEnabled(False)
                 next_btn.setEnabled(False)
                 return
-            
+
+            needle = search_text.lower()
             # Buscar em todos os nós
             for item in self.scene.items():
                 if isinstance(item, StyledNode):
                     text = item.get_text().lower()
-                    if search_text in text:
+                    if needle in text:
                         # Criar item na lista com preview do texto
                         preview = item.get_text()[:50] + "..." if len(item.get_text()) > 50 else item.get_text()
                         list_item = QListWidgetItem(preview)
                         list_item.setData(Qt.UserRole, item)  # Guardar referência ao objeto
                         results_list.addItem(list_item)
                         search_results.append(item)
-            
+
             # Atualizar contador
             total = len(search_results)
             if total > 0:
-                counter_label.setText(f"1 de {total} resultados")
-                current_index = 0
-                results_list.setCurrentRow(0)
-                go_to_result(0)
+                target_index = 0
+                if preserve_item is not None and preserve_item in search_results:
+                    target_index = search_results.index(preserve_item)
+                elif preserve_index is not None:
+                    target_index = max(0, min(preserve_index, total - 1))
+                current_index = target_index
+                results_list.setCurrentRow(target_index)
+                go_to_result(target_index)
                 prev_btn.setEnabled(total > 1)
                 next_btn.setEnabled(total > 1)
             else:
@@ -3842,70 +3904,133 @@ class AmareloMainWindow(QMainWindow):
                 counter_label.setText("0 de 0 resultados")
                 prev_btn.setEnabled(False)
                 next_btn.setEnabled(False)
-        
+
         # Função para ir para um resultado específico
         def go_to_result(index):
             nonlocal current_index
             if 0 <= index < len(search_results):
                 current_index = index
                 item = search_results[index]
-                
+
                 # Desselecionar todos os itens primeiro
                 self.scene.clearSelection()
-                
+
                 # Ajustar zoom para focar no item (zoom 100%)
                 self.view.resetTransform()
                 self.view.scale(1.0, 1.0)
-                
+
                 # Centralizar na visualização
                 self.view.centerOn(item)
-                
+
                 # Selecionar o item e garantir que está visível
                 item.setSelected(True)
-                
+
                 # Garantir que o item está na frente
                 item.setZValue(1000)
-                
+
                 # Agendar para restaurar z-value após um tempo
                 def restore_z():
                     if item:
                         item.setZValue(0)
                 QTimer.singleShot(2000, restore_z)
-                
+
                 # Atualizar lista
                 results_list.setCurrentRow(index)
-                
+
                 # Atualizar contador
                 counter_label.setText(f"{index + 1} de {len(search_results)} resultados")
-                
+
                 # Atualizar botões
                 prev_btn.setEnabled(index > 0)
                 next_btn.setEnabled(index < len(search_results) - 1)
-        
+
         # Navegação anterior
         def go_previous():
             nonlocal current_index
             if current_index > 0:
                 go_to_result(current_index - 1)
-        
+
         # Navegação próximo
         def go_next():
             nonlocal current_index
             if current_index < len(search_results) - 1:
                 go_to_result(current_index + 1)
-        
+
+        def replace_current():
+            query = search_input.text()
+            if not query:
+                return
+            if not search_results:
+                do_search()
+                if not search_results:
+                    return
+            if not (0 <= current_index < len(search_results)):
+                return
+            item = search_results[current_index]
+            old_index = current_index
+            result = replace_in_node(item, query, replace_input.text(), False)
+            if result is None:
+                do_search(preserve_item=item, preserve_index=old_index)
+                return
+            _, old_html, new_html, old_font = result
+            self.undo_stack.push(ChangeTextHtmlCommand(
+                item, old_html, new_html, "Substituir texto",
+                old_font=old_font, new_font=old_font))
+            do_search(preserve_item=item, preserve_index=old_index)
+            self.statusBar().showMessage("1 substituição realizada.", 3000)
+
+        def replace_all():
+            query = search_input.text()
+            if not query:
+                return
+            needle = query.lower()
+            targets = [
+                item for item in self.scene.items()
+                if isinstance(item, StyledNode) and needle in item.get_text().lower()
+            ]
+            if not targets:
+                do_search()
+                return
+            replacement = replace_input.text()
+            changes = []
+            total = 0
+            for item in targets:
+                result = replace_in_node(item, query, replacement, True)
+                if result is not None:
+                    count, old_html, new_html, old_font = result
+                    changes.append((item, old_html, new_html, old_font))
+                    total += count
+            if changes:
+                self.undo_stack.beginMacro("Substituir todos")
+                for item, old_html, new_html, old_font in changes:
+                    self.undo_stack.push(ChangeTextHtmlCommand(
+                        item, old_html, new_html, "Substituir texto",
+                        old_font=old_font, new_font=old_font))
+                self.undo_stack.endMacro()
+            do_search()
+            self.statusBar().showMessage(f"{total} substituição(ões) realizada(s).", 3000)
+
         # Conectar sinais
-        search_btn.clicked.connect(do_search)
-        search_input.returnPressed.connect(do_search)
+        search_btn.clicked.connect(lambda: do_search())
+        search_input.returnPressed.connect(lambda: do_search())
         prev_btn.clicked.connect(go_previous)
         next_btn.clicked.connect(go_next)
         results_list.itemClicked.connect(lambda item: go_to_result(results_list.row(item)))
-        
+        replace_btn.clicked.connect(replace_current)
+        replace_all_btn.clicked.connect(replace_all)
+        replace_input.returnPressed.connect(replace_current)
+
+        # O realce vale somente enquanto a janela Procurar estiver aberta.
+        def clear_search_highlights(*_args):
+            self.set_search_highlight("")
+
+        dialog.finished.connect(clear_search_highlights)
+        dialog.destroyed.connect(clear_search_highlights)
+
         # Focar no campo de pesquisa
         search_input.setFocus()
-        
-        self._show_non_modal(dialog)
 
+        self._show_non_modal(dialog)
 
     def show_shortcuts_dialog(self):
         """Abre diálogo para visualizar e editar teclas de atalho"""
@@ -4350,7 +4475,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.22</b></p>
+<p><b>Versão 1.6.23</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 
