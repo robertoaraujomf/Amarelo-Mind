@@ -6,6 +6,17 @@ from PySide6.QtGui import QFont, QColor, QTextCharFormat, QFontDatabase
 from PySide6.QtCore import Qt, Signal
 
 
+def _show_non_modal_dialog(dialog):
+    """Exibe um diálogo sem bloquear a janela principal."""
+    dialog.setModal(False)
+    dialog.setWindowModality(Qt.NonModal)
+    dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+    dialog.show()
+    dialog.raise_()
+    dialog.activateWindow()
+    return dialog
+
+
 class FontStyleDialog(QDialog):
     def __init__(self, current_font=None, parent=None, current_format=None):
         super().__init__(parent)
@@ -155,12 +166,31 @@ class FontStyleDialog(QDialog):
         return fmt
     
     @staticmethod
-    def get_font_and_format(current_font=None, parent=None, current_format=None):
+    def get_font_and_format(current_font=None, parent=None,
+                            current_format=None, callback=None):
+        """Abre o diálogo de fonte.
+
+        Com ``callback``, o diálogo é exibido de forma não modal e o callback
+        recebe ``(font, fmt, ok)`` ao ser confirmado/cancelado. Sem callback,
+        mantém o comportamento síncrono antigo.
+        """
         dialog = FontStyleDialog(current_font, parent, current_format)
-        result = dialog.exec()
-        if result:
-            return dialog.get_font(), dialog.get_format(), True
-        return None, None, False
+        if callback is None:
+            result = dialog.exec()
+            if result:
+                return dialog.get_font(), dialog.get_format(), True
+            return None, None, False
+
+        def _accepted():
+            callback(dialog.get_font(), dialog.get_format(), True)
+
+        def _rejected():
+            callback(None, None, False)
+
+        dialog.accepted.connect(_accepted)
+        dialog.rejected.connect(_rejected)
+        _show_non_modal_dialog(dialog)
+        return dialog
 
 
 class ColorPickerDialog(QDialog):
@@ -388,16 +418,33 @@ class ColorPickerDialog(QDialog):
         return self._current_color
     
     @staticmethod
-    def get_color_value(initial_color=None, parent=None):
+    def get_color_value(initial_color=None, parent=None, callback=None):
+        """Abre o seletor de cor.
+
+        Com ``callback``, exibe de forma não modal e chama
+        ``callback(color, ok)`` ao confirmar/cancelar.
+        """
         dialog = ColorPickerDialog(initial_color, parent)
-        result = dialog.exec()
-        if result:
-            return dialog.get_color(), True
-        return None, False
+        if callback is None:
+            result = dialog.exec()
+            if result:
+                return dialog.get_color(), True
+            return None, False
+
+        def _accepted():
+            callback(dialog.get_color(), True)
+
+        def _rejected():
+            callback(None, False)
+
+        dialog.accepted.connect(_accepted)
+        dialog.rejected.connect(_rejected)
+        _show_non_modal_dialog(dialog)
+        return dialog
 
 
 class ConnectionStyleDialog(QDialog):
-    """Janela modal para personalizar todas as linhas de conexão do arquivo."""
+    """Janela não modal para personalizar todas as linhas de conexão do arquivo."""
 
     OPTIONS = (
         ("free", "Retas livres"),
@@ -440,9 +487,27 @@ class ConnectionStyleDialog(QDialog):
         return "orthogonal"
 
     @staticmethod
-    def get_style_value(current_style="orthogonal", parent=None):
+    def get_style_value(current_style="orthogonal", parent=None,
+                        callback=None):
+        """Abre o seletor de estilo de conexão.
+
+        Com ``callback``, exibe de forma não modal e chama
+        ``callback(style, ok)`` ao confirmar/cancelar.
+        """
         dialog = ConnectionStyleDialog(current_style, parent)
-        result = dialog.exec()
-        if result == QDialog.DialogCode.Accepted:
-            return dialog.get_style(), True
-        return None, False
+        if callback is None:
+            result = dialog.exec()
+            if result == QDialog.DialogCode.Accepted:
+                return dialog.get_style(), True
+            return None, False
+
+        def _accepted():
+            callback(dialog.get_style(), True)
+
+        def _rejected():
+            callback(None, False)
+
+        dialog.accepted.connect(_accepted)
+        dialog.rejected.connect(_rejected)
+        _show_non_modal_dialog(dialog)
+        return dialog

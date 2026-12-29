@@ -1186,7 +1186,7 @@ class ExportPreviewDialog(QDialog):
         self._selecao_anterior = list(self.scene_.selectedItems())
 
         self.setWindowTitle("Prévia do desmembramento")
-        self.setModal(True)
+        self.setModal(False)
         self.resize(max(720, int(window.width() * 0.7)),
                     max(520, int(window.height() * 0.7)))
         self.setMinimumSize(560, 420)
@@ -1641,6 +1641,27 @@ class AmareloMainWindow(QMainWindow):
         self.dark_mode = bool(dark_mode)
         self.apply_theme(variants["escuro" if self.dark_mode else "claro"])
 
+    def _show_non_modal(self, dialog):
+        """Exibe uma janela/diálogo secundária sem bloquear a principal."""
+        dialog.setModal(False)
+        dialog.setWindowModality(Qt.NonModal)
+        dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+        if not hasattr(self, "_secondary_dialogs"):
+            self._secondary_dialogs = []
+        self._secondary_dialogs.append(dialog)
+
+        def _forget(*_args):
+            try:
+                self._secondary_dialogs.remove(dialog)
+            except ValueError:
+                pass
+
+        dialog.destroyed.connect(_forget)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        return dialog
+
     def show_themes_dialog(self):
         from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
                                        QLabel, QButtonGroup, QRadioButton, QWidget)
@@ -1775,7 +1796,7 @@ class AmareloMainWindow(QMainWindow):
         btn_layout.addWidget(cancel_btn)
         layout.addLayout(btn_layout)
 
-        dialog.exec()
+        self._show_non_modal(dialog)
 
     def _get_shortcuts_file(self):
         config_dir = os.path.join(os.path.expanduser("~"), ".config", "amarelo-mind")
@@ -2072,120 +2093,135 @@ class AmareloMainWindow(QMainWindow):
         if sel:
             self._edit_media_playlist(sel[0])
             return
-        
+
         choice = QMessageBox(self)
         choice.setWindowTitle("Inserir mídia")
         choice.setText("Escolha a origem da mídia")
         disco_btn = choice.addButton("Disco", QMessageBox.AcceptRole)
         url_btn = choice.addButton("URL", QMessageBox.ActionRole)
         cancel_btn = choice.addButton("Cancelar", QMessageBox.RejectRole)
-        choice.exec()
 
-        clicked = choice.clickedButton()
-        if clicked == cancel_btn:
-            return
+        pending_action = {"value": "cancel"}
 
-        base_pos = self.view.mapToScene(self.view.viewport().rect().center())
-        offset_x = 0
+        def _on_button(button):
+            if button == disco_btn:
+                pending_action["value"] = "disco"
+            elif button == url_btn:
+                pending_action["value"] = "url"
+            else:
+                pending_action["value"] = "cancel"
 
-        if clicked == disco_btn:
-            filters = (
-                "Imagens (*.png *.jpg *.jpeg *.bmp *.gif *.webp);;"
-                "Áudio (*.mp3 *.wav *.ogg);;"
-                "Vídeo (*.mp4 *.avi *.mkv *.mov);;"
-                "Todos (*.*)"
-            )
-            paths, _ = QFileDialog.getOpenFileNames(self, "Inserir mídia do disco", "", filters)
-            if not paths:
-                return
-            images = []
-            av_sources = []
-            for p in paths:
-                img = QImage(p)
-                if not img.isNull():
-                    images.append((img, p))
+        def _handle_choice(action):
+            base_pos = self.view.mapToScene(self.view.viewport().rect().center())
+
+            if action == "disco":
+                filters = (
+                    "Imagens (*.png *.jpg *.jpeg *.bmp *.gif *.webp);;"
+                    "Áudio (*.mp3 *.wav *.ogg);;"
+                    "Vídeo (*.mp4 *.avi *.mkv *.mov);;"
+                    "Todos (*.*)"
+                )
+                paths, _ = QFileDialog.getOpenFileNames(self, "Inserir mídia do disco", "", filters)
+                if not paths:
+                    return
+                images = []
+                av_sources = []
+                for p in paths:
+                    img = QImage(p)
+                    if not img.isNull():
+                        images.append((img, p))
+                    else:
+                        av_sources.append(p)
+                if not images:
+                    if av_sources:
+                        if len(av_sources) == 1:
+                            item = MediaAVItem(av_sources[0])
+                            item.setPos(base_pos)
+                            self.undo_stack.push(AddItemCommand(self.scene, item, "Adicionar mídia AV", self))
+                        else:
+                            slider = MediaAVSliderItem(av_sources)
+                            slider.setPos(base_pos)
+                            self.undo_stack.push(AddItemCommand(self.scene, slider, "Adicionar slider AV", self))
+                    return
+                if len(images) == 1:
+                    img, src = images[0]
+                    item = MediaImageItem(img, source=src)
+                    item.setPos(base_pos)
+                    self.undo_stack.push(AddItemCommand(self.scene, item, "Adicionar imagem", self))
                 else:
-                    av_sources.append(p)
-            if not images:
+                    imgs = [im for im, _ in images]
+                    slider = MediaSliderImageItem(imgs, [s for _, s in images])
+                    slider.setPos(base_pos)
+                    self.undo_stack.push(AddItemCommand(self.scene, slider, "Adicionar slider de imagens", self))
+                # Inserir também quaisquer arquivos AV restantes como itens individuais
                 if av_sources:
+                    base_y = base_pos.y() + 20 + (images[0][0].height() if images else 0)
                     if len(av_sources) == 1:
                         item = MediaAVItem(av_sources[0])
-                        item.setPos(base_pos)
+                        item.setPos(QPointF(base_pos.x(), base_y))
                         self.undo_stack.push(AddItemCommand(self.scene, item, "Adicionar mídia AV", self))
                     else:
                         slider = MediaAVSliderItem(av_sources)
-                        slider.setPos(base_pos)
+                        slider.setPos(QPointF(base_pos.x(), base_y))
                         self.undo_stack.push(AddItemCommand(self.scene, slider, "Adicionar slider AV", self))
                 return
-            if len(images) == 1:
-                img, src = images[0]
-                item = MediaImageItem(img, source=src)
-                item.setPos(base_pos)
-                self.undo_stack.push(AddItemCommand(self.scene, item, "Adicionar imagem", self))
-            else:
-                imgs = [im for im, _ in images]
-                slider = MediaSliderImageItem(imgs, [s for _, s in images])
-                slider.setPos(base_pos)
-                self.undo_stack.push(AddItemCommand(self.scene, slider, "Adicionar slider de imagens", self))
-            # Inserir também quaisquer arquivos AV restantes como itens individuais
-            if av_sources:
-                base_y = base_pos.y() + 20 + (images[0][0].height() if images else 0)
-                if len(av_sources) == 1:
-                    item = MediaAVItem(av_sources[0])
-                    item.setPos(QPointF(base_pos.x(), base_y))
-                    self.undo_stack.push(AddItemCommand(self.scene, item, "Adicionar mídia AV", self))
-                else:
-                    slider = MediaAVSliderItem(av_sources)
-                    slider.setPos(QPointF(base_pos.x(), base_y))
-                    self.undo_stack.push(AddItemCommand(self.scene, slider, "Adicionar slider AV", self))
-            return
 
-        if clicked == url_btn:
-            text, ok = QInputDialog.getMultiLineText(self, "Inserir por URL", "Uma URL por linha:")
-            if not ok or not text.strip():
-                return
-            urls = [u.strip() for u in text.splitlines() if u.strip()]
-            img_pairs = []
-            video_urls = []
-            for u in urls:
-                u_lower = u.lower()
-                if any(ext in u_lower for ext in ['.mp4', '.avi', '.mkv', '.mov', '.mp3', '.wav', '.ogg', 'youtube.com', 'youtu.be', 'vimeo.com']):
-                    video_urls.append(u)
-                else:
-                    try:
-                        with urllib.request.urlopen(u) as resp:
-                            data = resp.read()
-                        img = QImage()
-                        img.loadFromData(data)
-                        if not img.isNull():
-                            img_pairs.append((img, u))
-                    except Exception:
-                        pass
-            
-            if video_urls:
-                if len(video_urls) == 1:
-                    item = MediaAVItem(video_urls[0])
-                    item.setPos(base_pos)
-                    self.undo_stack.push(AddItemCommand(self.scene, item, "Adicionar vídeo", self))
-                else:
-                    slider = MediaAVSliderItem(video_urls)
-                    slider.setPos(base_pos)
-                    self.undo_stack.push(AddItemCommand(self.scene, slider, "Adicionar slider de vídeos", self))
+            if action == "url":
+                text, ok = QInputDialog.getMultiLineText(self, "Inserir por URL", "Uma URL por linha:")
+                if not ok or not text.strip():
+                    return
+                urls = [u.strip() for u in text.splitlines() if u.strip()]
+                img_pairs = []
+                video_urls = []
+                for u in urls:
+                    u_lower = u.lower()
+                    if any(ext in u_lower for ext in ['.mp4', '.avi', '.mkv', '.mov', '.mp3', '.wav', '.ogg', 'youtube.com', 'youtu.be', 'vimeo.com']):
+                        video_urls.append(u)
+                    else:
+                        try:
+                            with urllib.request.urlopen(u) as resp:
+                                data = resp.read()
+                            img = QImage()
+                            img.loadFromData(data)
+                            if not img.isNull():
+                                img_pairs.append((img, u))
+                        except Exception:
+                            pass
+
+                if video_urls:
+                    if len(video_urls) == 1:
+                        item = MediaAVItem(video_urls[0])
+                        item.setPos(base_pos)
+                        self.undo_stack.push(AddItemCommand(self.scene, item, "Adicionar vídeo", self))
+                    else:
+                        slider = MediaAVSliderItem(video_urls)
+                        slider.setPos(base_pos)
+                        self.undo_stack.push(AddItemCommand(self.scene, slider, "Adicionar slider de vídeos", self))
+                    if not img_pairs:
+                        return
+
                 if not img_pairs:
                     return
-            
-            if not img_pairs:
-                return
-            if len(img_pairs) == 1:
-                img, src = img_pairs[0]
-                item = MediaImageItem(img, source=src)
-                item.setPos(base_pos)
-                self.undo_stack.push(AddItemCommand(self.scene, item, "Adicionar imagem", self))
-            else:
-                imgs = [im for im, _ in img_pairs]
-                slider = MediaSliderImageItem(imgs, [s for _, s in img_pairs])
-                slider.setPos(base_pos)
-                self.undo_stack.push(AddItemCommand(self.scene, slider, "Adicionar slider de imagens", self))
+                if len(img_pairs) == 1:
+                    img, src = img_pairs[0]
+                    item = MediaImageItem(img, source=src)
+                    item.setPos(base_pos)
+                    self.undo_stack.push(AddItemCommand(self.scene, item, "Adicionar imagem", self))
+                else:
+                    imgs = [im for im, _ in img_pairs]
+                    slider = MediaSliderImageItem(imgs, [s for _, s in img_pairs])
+                    slider.setPos(base_pos)
+                    self.undo_stack.push(AddItemCommand(self.scene, slider, "Adicionar slider de imagens", self))
+
+        choice.buttonClicked.connect(_on_button)
+
+        def _on_finished(_result):
+            action = pending_action["value"]
+            if action != "cancel":
+                QTimer.singleShot(0, lambda a=action: _handle_choice(a))
+
+        choice.finished.connect(_on_finished)
+        self._show_non_modal(choice)
 
     def _edit_media_playlist(self, media_item):
         if isinstance(media_item, MediaSliderImageItem):
@@ -2253,7 +2289,7 @@ class AmareloMainWindow(QMainWindow):
         layout.addLayout(btn_layout)
         
         close_btn.clicked.connect(dialog.accept)
-        dialog.exec()
+        self._show_non_modal(dialog)
 
     def _edit_single_av(self, media_item):
         """Edita um AV único - oferece converter para slider"""
@@ -2294,7 +2330,7 @@ class AmareloMainWindow(QMainWindow):
         layout.addLayout(btn_layout)
         
         close_btn.clicked.connect(dialog.accept)
-        dialog.exec()
+        self._show_non_modal(dialog)
 
     def _edit_image_slider_playlist(self, slider):
         dialog = QDialog(self)
@@ -2375,7 +2411,7 @@ class AmareloMainWindow(QMainWindow):
         down_btn.clicked.connect(move_down)
         close_btn.clicked.connect(dialog.accept)
 
-        dialog.exec()
+        self._show_non_modal(dialog)
 
     def _edit_av_slider_playlist(self, slider):
         dialog = QDialog(self)
@@ -2444,7 +2480,7 @@ class AmareloMainWindow(QMainWindow):
         down_btn.clicked.connect(move_down)
         close_btn.clicked.connect(dialog.accept)
 
-        dialog.exec()
+        self._show_non_modal(dialog)
 
     def _connect_text_signals(self):
         """Conecta sinais de seleção de texto de todos os StyledNode na cena"""
@@ -2523,15 +2559,16 @@ class AmareloMainWindow(QMainWindow):
         self.scene.update()
 
     def customize_connection_lines(self):
-        """Abre a janela modal para personalizar as linhas de todos os arquivos."""
-        from core.connection import SmartConnection
-        style, ok = ConnectionStyleDialog.get_style_value(
-            self.connection_style, self)
-        if not ok or not style or style == self.connection_style:
-            return
-        self.undo_stack.push(ConnectionStyleCommand(
-            self, self.connection_style, style))
-        self.update_button_states()
+        """Abre a janela para personalizar as linhas de todos os arquivos."""
+        def _apply_style(style, ok):
+            if not ok or not style or style == self.connection_style:
+                return
+            self.undo_stack.push(ConnectionStyleCommand(
+                self, self.connection_style, style))
+            self.update_button_states()
+
+        ConnectionStyleDialog.get_style_value(
+            self.connection_style, self, callback=_apply_style)
 
     def delete_selected(self):
         to_remove = list(self.scene.selectedItems())
@@ -2632,9 +2669,8 @@ class AmareloMainWindow(QMainWindow):
     def _apply_connect_dialog_shortcut(self, button, shortcut_name):
         """Associa a tecla de atalho configurada a um botão do diálogo.
 
-        O atalho só vale enquanto o QMessageBox modal está aberto: a barra de
-        ferramentas fica bloqueada atrás dele, então a tecla executa a ação
-        do diálogo imediatamente, sem ambigüedad com a barra.
+        O atalho vale enquanto a janela do diálogo está ativa, executando a
+        ação correspondente sem ambiguidade com a barra de ferramentas.
         """
         seq = (self.custom_shortcuts.get(shortcut_name) or "").strip()
         if not seq:
@@ -2664,15 +2700,31 @@ class AmareloMainWindow(QMainWindow):
         self._apply_connect_dialog_shortcut(btn_connect, "Conectar ou desconectar objetos")
         self._apply_connect_dialog_shortcut(btn_split, "Desmembrar mapa mental")
         self._apply_connect_dialog_shortcut(btn_merge, "Conectar a outro mapa mental")
-        msg.exec()
-        clicked = msg.clickedButton()
-        if clicked == btn_connect:
-            self.connect_selected_objects()
-        elif clicked == btn_split:
-            self._split_mindmap(obj)
-        elif clicked == btn_merge:
-            self._connect_to_other_mindmap(obj)
-        # Cancelar: nada é feito
+
+        pending = {"action": "cancel"}
+
+        def _on_button(button):
+            if button == btn_connect:
+                pending["action"] = "connect"
+            elif button == btn_split:
+                pending["action"] = "split"
+            elif button == btn_merge:
+                pending["action"] = "merge"
+            else:
+                pending["action"] = "cancel"
+
+        def _on_finished(_result):
+            action = pending["action"]
+            if action == "connect":
+                QTimer.singleShot(0, self.connect_selected_objects)
+            elif action == "split":
+                QTimer.singleShot(0, lambda: self._split_mindmap(obj))
+            elif action == "merge":
+                QTimer.singleShot(0, lambda: self._connect_to_other_mindmap(obj))
+
+        msg.buttonClicked.connect(_on_button)
+        msg.finished.connect(_on_finished)
+        self._show_non_modal(msg)
 
     def _get_posterior_subgraph(self, obj):
         """Retorna (descendants, conns_both, conns_boundary).
@@ -2754,10 +2806,19 @@ class AmareloMainWindow(QMainWindow):
         )
         btn_locate = msg.addButton("Localizar objeto solto", QMessageBox.ButtonRole.AcceptRole)
         btn_cancel = msg.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
-        msg.exec()
-        clicked = msg.clickedButton()
-        if clicked == btn_locate:
-            self._locate_node(target)
+
+        pending = {"locate": False}
+
+        def _on_button(button):
+            pending["locate"] = button == btn_locate
+
+        def _on_finished(_result):
+            if pending["locate"]:
+                self._locate_node(target)
+
+        msg.buttonClicked.connect(_on_button)
+        msg.finished.connect(_on_finished)
+        self._show_non_modal(msg)
 
     def _split_mindmap(self, obj):
         """Desmembra o mapa a partir do objeto selecionado.
@@ -2807,20 +2868,25 @@ class AmareloMainWindow(QMainWindow):
           demais, até clicar em OK.
         """
         dlg = ExportPreviewDialog(self, root, planned, conns_both=conns_both, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            self.statusBar().showMessage("Desmembramento cancelado.", 5000)
-            return
 
-        nodes, c_both, c_boundary = self._export_set_from_selection(root)
-        if not nodes:
+        def _accepted():
+            nodes, c_both, c_boundary = self._export_set_from_selection(root)
+            if not nodes:
+                self.statusBar().showMessage(
+                    "Nenhum objeto selecionado. Desmembramento cancelado.", 5000
+                )
+                return
+            self._perform_split(nodes[0], nodes, c_both, c_boundary)
             self.statusBar().showMessage(
-                "Nenhum objeto selecionado. Desmembramento cancelado.", 5000
+                "Mapa mental exportado e removido do mapa atual.", 5000
             )
-            return
-        self._perform_split(nodes[0], nodes, c_both, c_boundary)
-        self.statusBar().showMessage(
-            "Mapa mental exportado e removido do mapa atual.", 5000
-        )
+
+        def _rejected():
+            self.statusBar().showMessage("Desmembramento cancelado.", 5000)
+
+        dlg.accepted.connect(_accepted)
+        dlg.rejected.connect(_rejected)
+        self._show_non_modal(dlg)
 
     def _export_set_from_selection(self, root):
         """Monta o conjunto de exportação a partir da seleção atual.
@@ -3225,49 +3291,49 @@ class AmareloMainWindow(QMainWindow):
                 current_font = cf.font()
         cursor_format = cursor.charFormat() if has_text_selection else None
 
-        # Abrir diálogo customizado
-        font, fmt, ok = FontStyleDialog.get_font_and_format(
-            current_font, self, cursor_format)
+        def _apply_font(font, fmt, ok):
+            if not ok or fmt is None or font is None:
+                return
 
-        if not ok or fmt is None or font is None:
-            return
+            commands = []
+            for target_node in targets:
+                old_html = target_node.text.document().toHtml()
+                old_font = QFont(target_node.text.font())
 
-        commands = []
-        for target_node in targets:
-            old_html = target_node.text.document().toHtml()
-            old_font = QFont(target_node.text.font())
+                if has_text_selection and target_node is primary_node:
+                    cursor = QTextCursor(target_node.text.document())
+                    cursor.setPosition(selection_start)
+                    cursor.setPosition(selection_end, QTextCursor.KeepAnchor)
+                    cursor.mergeCharFormat(fmt)
+                    target_node.text.setTextCursor(cursor)
+                else:
+                    # Aplicar a formatação ao objeto inteiro (documento todo)
+                    target_node.text.setFont(font)
+                    doc_cursor = QTextCursor(target_node.text.document())
+                    doc_cursor.select(QTextCursor.SelectionType.Document)
+                    doc_cursor.mergeCharFormat(fmt)
+                    doc_cursor.clearSelection()
+                    doc_cursor.movePosition(QTextCursor.MoveOperation.End)
+                    target_node.text.setTextCursor(doc_cursor)
 
-            if has_text_selection and target_node is primary_node:
-                cursor = QTextCursor(target_node.text.document())
-                cursor.setPosition(selection_start)
-                cursor.setPosition(selection_end, QTextCursor.KeepAnchor)
-                cursor.mergeCharFormat(fmt)
-                target_node.text.setTextCursor(cursor)
-            else:
-                # Aplicar a formatação ao objeto inteiro (documento todo)
-                target_node.text.setFont(font)
-                doc_cursor = QTextCursor(target_node.text.document())
-                doc_cursor.select(QTextCursor.SelectionType.Document)
-                doc_cursor.mergeCharFormat(fmt)
-                doc_cursor.clearSelection()
-                doc_cursor.movePosition(QTextCursor.MoveOperation.End)
-                target_node.text.setTextCursor(doc_cursor)
+                target_node.refresh_after_font_change()
+                new_html = target_node.text.document().toHtml()
+                new_font = QFont(target_node.text.font())
 
-            target_node.refresh_after_font_change()
-            new_html = target_node.text.document().toHtml()
-            new_font = QFont(target_node.text.font())
+                if old_html != new_html or old_font != new_font:
+                    commands.append(ChangeTextHtmlCommand(
+                        target_node, old_html, new_html, "Mudar fonte",
+                        old_font=old_font, new_font=new_font))
 
-            if old_html != new_html or old_font != new_font:
-                commands.append(ChangeTextHtmlCommand(
-                    target_node, old_html, new_html, "Mudar fonte",
-                    old_font=old_font, new_font=new_font))
+            if commands:
+                self.undo_stack.beginMacro("Mudar fonte")
+                for cmd in commands:
+                    self.undo_stack.push(cmd)
+                self.undo_stack.endMacro()
+            self.scene.update()
 
-        if commands:
-            self.undo_stack.beginMacro("Mudar fonte")
-            for cmd in commands:
-                self.undo_stack.push(cmd)
-            self.undo_stack.endMacro()
-        self.scene.update()
+        FontStyleDialog.get_font_and_format(
+            current_font, self, cursor_format, callback=_apply_font)
 
     def change_colors(self):
         target_node = None
@@ -3298,42 +3364,54 @@ class AmareloMainWindow(QMainWindow):
 
         if target_connection:
             current_color = target_connection.pen().color()
-            color, ok = ColorPickerDialog.get_color_value(current_color, self)
-            if ok:
+
+            def _apply_connection_color(color, ok):
+                if not ok or color is None:
+                    return
                 pen = target_connection.pen()
                 pen.setColor(color)
                 target_connection.setPen(pen)
                 target_connection.update()
+
+            ColorPickerDialog.get_color_value(
+                current_color, self, callback=_apply_connection_color)
             return
 
         cursor = target_node.text.textCursor()
         has_text_selection = cursor.hasSelection()
 
         if has_text_selection:
-            color, ok = ColorPickerDialog.get_color_value(QColor("#000000"), self)
-            if not ok:
-                return
+            def _apply_text_color(color, ok):
+                if not ok or color is None:
+                    return
+                self.undo_stack.beginMacro("Mudar cor do texto")
+                old_html = target_node.text.document().toHtml()
+                fmt = QTextCharFormat()
+                fmt.setForeground(color)
+                cursor.mergeCharFormat(fmt)
+                target_node.text.setTextCursor(cursor)
+                new_html = target_node.text.document().toHtml()
+                cmd = ChangeTextHtmlCommand(target_node, old_html, new_html, "Mudar cor do texto")
+                self.undo_stack.push(cmd)
+                self.undo_stack.endMacro()
 
-            self.undo_stack.beginMacro("Mudar cor do texto")
-            old_html = target_node.text.document().toHtml()
-            fmt = QTextCharFormat()
-            fmt.setForeground(color)
-            cursor.mergeCharFormat(fmt)
-            target_node.text.setTextCursor(cursor)
-            new_html = target_node.text.document().toHtml()
-            cmd = ChangeTextHtmlCommand(target_node, old_html, new_html, "Mudar cor do texto")
-            self.undo_stack.push(cmd)
-            self.undo_stack.endMacro()
+            ColorPickerDialog.get_color_value(
+                QColor("#000000"), self, callback=_apply_text_color)
         else:
             initial_color = QColor(target_node.custom_color) if target_node.custom_color else QColor("#FFFFFF")
-            color, ok = ColorPickerDialog.get_color_value(initial_color, self)
-            if ok:
+
+            def _apply_background_color(color, ok):
+                if not ok or color is None:
+                    return
                 self.undo_stack.beginMacro("Mudar cor de fundo")
                 old_state = {'node_type': target_node.node_type, 'custom_color': target_node.custom_color}
                 new_state = {'node_type': target_node.node_type, 'custom_color': color.name()}
                 cmd = ChangeNodeStyleCommand(target_node, old_state, new_state)
                 self.undo_stack.push(cmd)
                 self.undo_stack.endMacro()
+
+            ColorPickerDialog.get_color_value(
+                initial_color, self, callback=_apply_background_color)
     
     def toggle_shadow(self):
         items = [item for item in self.scene.selectedItems() if isinstance(item, StyledNode)]
@@ -3616,7 +3694,7 @@ class AmareloMainWindow(QMainWindow):
                 "Analisando a imagem...", "", 0, 100, self)
             progress_dialog.setWindowTitle("Importar mapa mental de imagem")
             progress_dialog.setCancelButton(None)
-            progress_dialog.setWindowModality(Qt.WindowModal)
+            progress_dialog.setWindowModality(Qt.NonModal)
             progress_dialog.setMinimumDuration(0)
             progress_dialog.setAutoClose(False)
             progress_dialog.setAutoReset(False)
@@ -3826,7 +3904,7 @@ class AmareloMainWindow(QMainWindow):
         # Focar no campo de pesquisa
         search_input.setFocus()
         
-        dialog.exec()
+        self._show_non_modal(dialog)
 
 
     def show_shortcuts_dialog(self):
@@ -4083,7 +4161,7 @@ class AmareloMainWindow(QMainWindow):
         btn_layout.addWidget(close_btn)
         layout.addLayout(btn_layout)
         
-        dialog.exec()
+        self._show_non_modal(dialog)
 
     def print_map(self):
         if not self.scene.items():
@@ -4092,91 +4170,97 @@ class AmareloMainWindow(QMainWindow):
         if rect.width() <= 0 or rect.height() <= 0:
             return
         dlg = PrintOptionsDialog(self)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        opts = dlg.get_options()
-        scale_factor = 1.0 + (opts['increase_percent'] / 100.0)
-        if scale_factor <= 0.01:
-            scale_factor = 0.01
-        nat_w, nat_h = rect.width(), rect.height()
-        big_w = max(1, int(nat_w * scale_factor))
-        big_h = max(1, int(nat_h * scale_factor))
-        big_img = QImage(big_w, big_h, QImage.Format_ARGB32)
-        big_img.fill(Qt.transparent)
-        pimg = QPainter(big_img)
-        pimg.setRenderHint(QPainter.Antialiasing)
-        pimg.setRenderHint(QPainter.TextAntialiasing)
-        pimg.setRenderHint(QPainter.SmoothPixmapTransform)
-        pimg.scale(scale_factor, scale_factor)
-        pimg.translate(-rect.left(), -rect.top())
-        self.scene.render(pimg, QRectF(0, 0, big_w, big_h), rect, Qt.IgnoreAspectRatio)
-        pimg.end()
 
-        printer = QPrinter(QPrinter.HighResolution)
-        margin_cm = float(opts.get('margin_cm', 1.0))
-        try:
-            from PySide6.QtGui import QPageLayout, QMarginsF
-            layoutp = printer.pageLayout()
-            layoutp.setUnits(QPageLayout.Centimeter)
-            layoutp.setMargins(QMarginsF(margin_cm, margin_cm, margin_cm, margin_cm))
-            printer.setPageLayout(layoutp)
-        except Exception:
-            pass
-        print_dlg = QPrintDialog(printer, self)
-        if print_dlg.exec() != QDialog.Accepted:
-            return
+        def _options_accepted():
+            opts = dlg.get_options()
+            scale_factor = 1.0 + (opts['increase_percent'] / 100.0)
+            if scale_factor <= 0.01:
+                scale_factor = 0.01
+            nat_w, nat_h = rect.width(), rect.height()
+            big_w = max(1, int(nat_w * scale_factor))
+            big_h = max(1, int(nat_h * scale_factor))
+            big_img = QImage(big_w, big_h, QImage.Format_ARGB32)
+            big_img.fill(Qt.transparent)
+            pimg = QPainter(big_img)
+            pimg.setRenderHint(QPainter.Antialiasing)
+            pimg.setRenderHint(QPainter.TextAntialiasing)
+            pimg.setRenderHint(QPainter.SmoothPixmapTransform)
+            pimg.scale(scale_factor, scale_factor)
+            pimg.translate(-rect.left(), -rect.top())
+            self.scene.render(pimg, QRectF(0, 0, big_w, big_h), rect, Qt.IgnoreAspectRatio)
+            pimg.end()
 
-        preview = QPrintPreviewDialog(printer, self)
-        def paint_preview(prn):
+            printer = QPrinter(QPrinter.HighResolution)
+            margin_cm = float(opts.get('margin_cm', 1.0))
             try:
                 from PySide6.QtGui import QPageLayout, QMarginsF
-                layoutp = prn.pageLayout()
+                layoutp = printer.pageLayout()
                 layoutp.setUnits(QPageLayout.Centimeter)
                 layoutp.setMargins(QMarginsF(margin_cm, margin_cm, margin_cm, margin_cm))
-                prn.setPageLayout(layoutp)
+                printer.setPageLayout(layoutp)
             except Exception:
                 pass
-            painter = QPainter(prn)
-            painter.setRenderHint(QPainter.Antialiasing)
-            painter.setRenderHint(QPainter.SmoothPixmapTransform)
-            try:
-                page_rect_px = prn.pageLayout().paintRectPixels(prn.resolution())
-            except Exception:
-                page_rect_px = prn.pageRect(QPrinter.DevicePixel)
-            tile_w = float(page_rect_px.width())
-            tile_h = float(page_rect_px.height())
-            if tile_w <= 0 or tile_h <= 0:
-                painter.end()
-                return
-            if not opts['divide']:
-                img_w, img_h = float(big_w), float(big_h)
-                scale = min(tile_w / img_w, tile_h / img_h) if img_w > 0 and img_h > 0 else 1.0
-                draw_w = img_w * scale
-                draw_h = img_h * scale
-                x = float(page_rect_px.x()) + (tile_w - draw_w) / 2.0
-                y = float(page_rect_px.y()) + (tile_h - draw_h) / 2.0
-                painter.drawImage(QRectF(x, y, draw_w, draw_h), big_img)
-            else:
-                cols = max(1, int((big_w + int(tile_w) - 1) // int(tile_w))) if int(tile_w) > 0 else 1
-                rows = max(1, int((big_h + int(tile_h) - 1) // int(tile_h))) if int(tile_h) > 0 else 1
-                page_idx = 0
-                for r in range(rows):
-                    for c in range(cols):
-                        if page_idx > 0:
-                            prn.newPage()
-                        src_x = c * tile_w
-                        src_y = r * tile_h
-                        src_w = min(tile_w, float(big_w) - src_x)
-                        src_h = min(tile_h, float(big_h) - src_y)
-                        if src_w <= 0 or src_h <= 0:
-                            continue
-                        src_rect = QRectF(src_x, src_y, src_w, src_h)
-                        dst_rect = QRectF(float(page_rect_px.x()), float(page_rect_px.y()), src_w, src_h)
-                        painter.drawImage(dst_rect, big_img, src_rect)
-                        page_idx += 1
-            painter.end()
-        preview.paintRequested.connect(paint_preview)
-        preview.exec()
+
+            print_dlg = QPrintDialog(printer, self)
+
+            def _print_accepted():
+                preview = QPrintPreviewDialog(printer, self)
+                def paint_preview(prn):
+                    try:
+                        from PySide6.QtGui import QPageLayout, QMarginsF
+                        layoutp = prn.pageLayout()
+                        layoutp.setUnits(QPageLayout.Centimeter)
+                        layoutp.setMargins(QMarginsF(margin_cm, margin_cm, margin_cm, margin_cm))
+                        prn.setPageLayout(layoutp)
+                    except Exception:
+                        pass
+                    painter = QPainter(prn)
+                    painter.setRenderHint(QPainter.Antialiasing)
+                    painter.setRenderHint(QPainter.SmoothPixmapTransform)
+                    try:
+                        page_rect_px = prn.pageLayout().paintRectPixels(prn.resolution())
+                    except Exception:
+                        page_rect_px = prn.pageRect(QPrinter.DevicePixel)
+                    tile_w = float(page_rect_px.width())
+                    tile_h = float(page_rect_px.height())
+                    if tile_w <= 0 or tile_h <= 0:
+                        painter.end()
+                        return
+                    if not opts['divide']:
+                        img_w, img_h = float(big_w), float(big_h)
+                        scale = min(tile_w / img_w, tile_h / img_h) if img_w > 0 and img_h > 0 else 1.0
+                        draw_w = img_w * scale
+                        draw_h = img_h * scale
+                        x = float(page_rect_px.x()) + (tile_w - draw_w) / 2.0
+                        y = float(page_rect_px.y()) + (tile_h - draw_h) / 2.0
+                        painter.drawImage(QRectF(x, y, draw_w, draw_h), big_img)
+                    else:
+                        cols = max(1, int((big_w + int(tile_w) - 1) // int(tile_w))) if int(tile_w) > 0 else 1
+                        rows = max(1, int((big_h + int(tile_h) - 1) // int(tile_h))) if int(tile_h) > 0 else 1
+                        page_idx = 0
+                        for r in range(rows):
+                            for c in range(cols):
+                                if page_idx > 0:
+                                    prn.newPage()
+                                src_x = c * tile_w
+                                src_y = r * tile_h
+                                src_w = min(tile_w, float(big_w) - src_x)
+                                src_h = min(tile_h, float(big_h) - src_y)
+                                if src_w <= 0 or src_h <= 0:
+                                    continue
+                                src_rect = QRectF(src_x, src_y, src_w, src_h)
+                                dst_rect = QRectF(float(page_rect_px.x()), float(page_rect_px.y()), src_w, src_h)
+                                painter.drawImage(dst_rect, big_img, src_rect)
+                                page_idx += 1
+                    painter.end()
+                preview.paintRequested.connect(paint_preview)
+                self._show_non_modal(preview)
+
+            print_dlg.accepted.connect(_print_accepted)
+            self._show_non_modal(print_dlg)
+
+        dlg.accepted.connect(_options_accepted)
+        self._show_non_modal(dlg)
 
     def show_help_dialog(self):
         """Abre diálogo de ajuda com dicas de uso"""
@@ -4250,7 +4334,7 @@ class AmareloMainWindow(QMainWindow):
         close_btn.clicked.connect(dialog.accept)
         layout.addWidget(close_btn)
         
-        dialog.exec()
+        self._show_non_modal(dialog)
 
     def show_about_dialog(self):
         """Abre diálogo sobre o aplicativo"""
@@ -4297,7 +4381,7 @@ class AmareloMainWindow(QMainWindow):
         close_btn.clicked.connect(dialog.accept)
         layout.addWidget(close_btn)
         
-        dialog.exec()
+        self._show_non_modal(dialog)
 
     # --------------------------------------------------
     # QUIZ
@@ -4457,7 +4541,7 @@ class AmareloMainWindow(QMainWindow):
         close_btn.clicked.connect(dialog.accept)
         layout.addWidget(close_btn)
         
-        dialog.exec()
+        self._show_non_modal(dialog)
 
 
   # ======================================================
