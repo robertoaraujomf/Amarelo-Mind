@@ -2,7 +2,7 @@
 set -e
 
 APP_NAME="amarelo-mind"
-VERSION="1.6.21"
+VERSION="1.6.22"
 BUILD_DIR="build_deb"
 PKG_DIR="${BUILD_DIR}/${APP_NAME}_${VERSION}"
 
@@ -147,7 +147,7 @@ Version: ${VERSION}
 Section: office
 Priority: optional
 Architecture: amd64
-Depends: libc6 (>= 2.34), libstdc++6, libglib2.0-0 (>= 2.68), libdbus-1-3, libxcb1, libxkbcommon0, libfontconfig1, libfreetype6
+Depends: libc6 (>= 2.34), libstdc++6, libglib2.0-0 (>= 2.68), libdbus-1-3, libxcb1, libxkbcommon0, libfontconfig1, libfreetype6, tesseract-ocr
 Maintainer: Amarelo Team <team@amarelo.br>
 Description: Interactive Mind Mapping Tool
  A visual mind mapping application for creating and organizing ideas.

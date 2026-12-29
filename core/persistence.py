@@ -271,38 +271,89 @@ class PersistenceManager:
             offset = end
         return None
 
-    def read_map_data_from_image(self, file_path: str):
-        """Recupera os dados de um mapa embutidos num PNG exportado."""
+    def read_map_data_from_image(self, file_path: str,
+                                 reconstruct: bool = True,
+                                 progress=None,
+                                 raise_on_error: bool = False):
+        """Recupera os dados de um mapa embutidos num PNG exportado.
+
+        Quando o PNG não tem os metadados do Amarelo Mind e reconstruct é
+        True, reconstrói o mapa pela análise visual da imagem (nós, cores,
+        texto por OCR e conexões). Mantém compatibilidade com o caminho
+        rápido por metadados.
+        """
         text = self.read_png_metadata(file_path)
-        if not text:
+        data = None
+        if text:
+            try:
+                payload = json.loads(text)
+            except Exception:
+                payload = None
+            if isinstance(payload, dict) and \
+                    payload.get("format") == self.PNG_MAP_FORMAT and \
+                    str(payload.get("version", "")) == self.FILE_VERSION:
+                candidate = payload.get("map")
+                if isinstance(candidate, dict):
+                    nodes = candidate.get("nodes")
+                    connections = candidate.get("connections")
+                    valid = (
+                        isinstance(nodes, list)
+                        and isinstance(connections, list)
+                        and bool(nodes)
+                        and all(isinstance(node, dict)
+                                and "x" in node and "y" in node
+                                for node in nodes)
+                        and all(isinstance(conn, dict)
+                                for conn in connections)
+                    )
+                    if valid:
+                        data = candidate
+
+        if data is not None:
+            return data
+        if not reconstruct:
             return None
+
+        from core.image_import import (
+            ImageImportError, reconstruct_map_from_image)
         try:
-            payload = json.loads(text)
+            return reconstruct_map_from_image(
+                file_path, progress=progress)
+        except ImageImportError:
+            if raise_on_error:
+                raise
+            return None
         except Exception:
+            if raise_on_error:
+                raise
             return None
-        if not isinstance(payload, dict):
-            return None
-        if payload.get("format") != self.PNG_MAP_FORMAT:
-            return None
-        if str(payload.get("version", "")) != self.FILE_VERSION:
-            return None
-        data = payload.get("map")
-        if not isinstance(data, dict):
-            return None
-        nodes = data.get("nodes")
-        connections = data.get("connections")
-        if not isinstance(nodes, list) or not isinstance(connections, list):
-            return None
-        if not nodes:
-            return None
-        for node in nodes:
-            if not isinstance(node, dict) or "x" not in node or "y" not in node:
-                return None
-        for conn in connections:
-            if not isinstance(conn, dict):
-                return None
-        return data
-    
+
+    @staticmethod
+    def _apply_node_geometry(node, node_data):
+        """Restaura a geometria exata salva/detectada do nó.
+
+        Definir o texto/HTML dispara _adjust_rect_to_text; em seguida
+        reaplicamos o retângulo original (inclusive em títulos) para manter
+        fielmente o layout do mapa importado.
+        """
+        from PySide6.QtCore import QRectF
+        width = max(1.0, float(node_data.get("w", node.rect().width())))
+        height = max(1.0, float(node_data.get("h", node.rect().height())))
+        node.prepareGeometryChange()
+        node.setRect(QRectF(0.0, 0.0, width, height))
+        node.width = width
+        node.height = height
+        if getattr(node, "_is_title", False):
+            side = min(width, height)
+            inscribed = side / 1.414
+            node.text.setTextWidth(max(20.0, inscribed - 20.0))
+            node._original_rect = QRectF(0.0, 0.0, width, height)
+        else:
+            node.text.setTextWidth(max(20.0, width - 20.0))
+        node._center_text_vertical()
+        node._update_handle_positions()
+        node.update_color()
+
     def _build_node(self, node_data):
         """Cria um StyledNode a partir dos dados do arquivo (sem adicionar à cena)."""
         from items.shapes import StyledNode
@@ -334,6 +385,8 @@ class PersistenceManager:
 
         if node_data.get("is_title"):
             node.set_is_title(True)
+
+        self._apply_node_geometry(node, node_data)
         return node
 
     def load_from_file(self, file_path: str, scene, window=None) -> bool:

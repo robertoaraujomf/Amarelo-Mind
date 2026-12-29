@@ -9,16 +9,19 @@
 ### Pré-requisitos
 - Python 3.10+
 - PySide6
-- PIL (Pillow)
-- NumPy (opcional, para PySide6)
+- Pillow, NumPy, SciPy e OpenCV (`opencv-python`) — usados também na importação de imagens
+- Tesseract OCR (pacote `tesseract-ocr` no Linux) para reconhecer o texto ao importar imagens sem metadados
 
 ### Setup
 ```bash
 # Clonar ou entrar no diretório
 cd "c:\Projetos\Amarelo\Amarelo Mind"
 
-# Instalar dependências (se não tiver)
-pip install PySide6 Pillow
+# Instalar dependências Python
+pip install -r requirements.txt
+
+# Tesseract OCR (Debian/Ubuntu)
+sudo apt install tesseract-ocr
 
 # Executar
 python main.py
@@ -74,6 +77,7 @@ Selecione o nó e pressione um número de 1-9:
 | Abrir | Ctrl+A | Carrega projeto salvo |
 | Salvar | Ctrl+S | Salva projeto |
 | Exportar PNG | - | Salva como imagem |
+| Importar imagem | - | Reconstrói um mapa editável a partir de um PNG exportado |
 
 ### Edição
 | Ação | Atalho | Descrição |
@@ -161,6 +165,16 @@ Mostra contagem por tipo, total de nós, etc.
 }
 ```
 
+## 🖼️ Importar Mapa de uma Imagem
+
+Use **Importar** para recuperar um mapa mental editável a partir de uma imagem PNG exportada pelo Amarelo Mind:
+
+- **PNG exportado pelo próprio app:** os dados do mapa ficam embutidos nos metadados e são restaurados instantaneamente, com fidelidade total.
+- **Imagem sem metadados** (exports antigos, PNG editado, JPEG, etc.): o app reconstrói visualmente os nós, posições, tamanhos, cores/estilos, conexões e textos:
+  - textos são reconhecidos por OCR com o modelo de português embutido em `assets/tessdata/por.traineddata`;
+  - requer o executável `tesseract` instalado (já declarado como dependência do pacote `.deb`);
+  - revise os textos após a importação, pois o OCR pode confundir palavras em imagens de baixa resolução.
+
 ## 🎮 Navegação no Canvas
 
 ### Mover Vista
@@ -231,6 +245,7 @@ Amarelo Mind/
 ├── README.md               # Este arquivo
 ├── assets/
 │   ├── styles.qss
+│   ├── tessdata/por.traineddata  # Modelo OCR português
 │   └── icons/
 ├── items/
 │   ├── shapes.py           # Classe StyledNode
@@ -238,6 +253,7 @@ Amarelo Mind/
 │   └── ...
 └── core/
     ├── persistence.py      # Salvar/Carregar
+    ├── image_import.py     # Reconstrução de mapa a partir de imagem
     ├── item_filter.py      # Filtros
     ├── connection.py       # Conexões
     └── ...

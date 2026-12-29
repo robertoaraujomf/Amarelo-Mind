@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QToolBar, QFileDialog, QFrame, QFontDialog, QColorDialog,
     QMessageBox, QGraphicsTextItem, QDialog, QInputDialog,
     QVBoxLayout, QHBoxLayout, QListWidget, QPushButton, QLabel,
-    QCheckBox, QDoubleSpinBox, QFormLayout, QToolButton
+    QCheckBox, QDoubleSpinBox, QFormLayout, QToolButton, QProgressDialog
 )
 from PySide6.QtCore import (
     Qt, QSize, QPointF, QRectF, QTimer, QMimeData, QBuffer, QIODevice,
@@ -3600,10 +3600,50 @@ class AmareloMainWindow(QMainWindow):
         if not path:
             return
 
-        data = self.persistence.read_map_data_from_image(path)
+        # Caminho rápido: mapas exportados com metadados embutidos no PNG.
+        data = None
+        try:
+            data = self.persistence.read_map_data_from_image(
+                path, reconstruct=False)
+        except Exception:
+            data = None
+
+        error_message = None
+        if not data:
+            # Fallback: reconstrói visualmente mapas exportados sem
+            # metadados (versões antigas ou imagens editadas).
+            progress_dialog = QProgressDialog(
+                "Analisando a imagem...", "", 0, 100, self)
+            progress_dialog.setWindowTitle("Importar mapa mental de imagem")
+            progress_dialog.setCancelButton(None)
+            progress_dialog.setWindowModality(Qt.WindowModal)
+            progress_dialog.setMinimumDuration(0)
+            progress_dialog.setAutoClose(False)
+            progress_dialog.setAutoReset(False)
+            progress_dialog.setValue(0)
+            QApplication.processEvents()
+
+            def update_progress(message, fraction):
+                progress_dialog.setLabelText(message)
+                progress_dialog.setValue(
+                    max(0, min(100, int(round(fraction * 100)))))
+                QApplication.processEvents()
+
+            try:
+                data = self.persistence.read_map_data_from_image(
+                    path, reconstruct=True, progress=update_progress,
+                    raise_on_error=True)
+            except Exception as exc:
+                error_message = str(exc).strip() or None
+            finally:
+                progress_dialog.close()
+                progress_dialog.deleteLater()
+                QApplication.processEvents()
+
         if not data:
             QMessageBox.critical(
                 self, "Erro ao importar",
+                error_message or
                 "A imagem selecionada não é de um mapa mental compatível "
                 "com o Amarelo Mind."
             )
@@ -4226,7 +4266,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.21</b></p>
+<p><b>Versão 1.6.22</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 
