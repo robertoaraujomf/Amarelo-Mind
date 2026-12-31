@@ -618,11 +618,6 @@ class InfiniteCanvas(QGraphicsView):
         self.alignment_guides = AlignmentGuidesManager(scene)
         self._moving_item = None
         
-        # Sistema de drag para conexões
-        self._dragging_connection = False
-        self._dragged_connection = None
-        self._drag_offset = QPointF()
-        
         # Sistema de drag para itens (evita mover apenas com clique)
         self._dragging_item = None
         self._drag_start_pos = None
@@ -751,9 +746,10 @@ class InfiniteCanvas(QGraphicsView):
             if hasattr(main_window, 'reveal_all_items'):
                 main_window.reveal_all_items()
         
-        # Verificar se clicou em uma conexão para iniciar drag
+        # Clique simples em uma conexão nunca a seleciona nem a destaca.
+        # A seleção de conexões ocorre somente por clique duplo preciso.
         if isinstance(item_clicked, SmartConnection):
-            self._start_drag_connection(item_clicked, event.position().toPoint())
+            event.accept()
             return
         
         # Se clicou em um Handle, sempre deixa o evento passar para o Handle processar
@@ -830,11 +826,6 @@ class InfiniteCanvas(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        # Se está arrastando uma conexão
-        if self._dragging_connection and self._dragged_connection:
-            self._update_drag_connection(event.position().toPoint())
-            return
-        
         # Se está fazendo pan com movimento suave
         if self._panning:
             # Calcular delta com movimento mais responsivo
@@ -913,11 +904,6 @@ class InfiniteCanvas(QGraphicsView):
         # Limpar linhas de alinhamento
         self.alignment_guides.clear_guides()
         
-        # Se estava arrastando uma conexão
-        if self._dragging_connection and event.button() == Qt.LeftButton:
-            self._end_drag_connection()
-            return
-        
         # Se estava fazendo seleção retangular (botão direito)
         if event.button() == Qt.RightButton and self.dragMode() == QGraphicsView.RubberBandDrag:
             # Resetar para modo de seleção padrão após seleção retangular
@@ -958,70 +944,6 @@ class InfiniteCanvas(QGraphicsView):
             self._panning = False
         self.setCursor(Qt.ArrowCursor)
 
-    def _start_drag_connection(self, connection, mouse_pos):
-        """Inicia arrastar uma conexão"""
-        self._dragging_connection = True
-        self._dragged_connection = connection
-        self._drag_offset = self.mapToScene(mouse_pos) - self.mapToScene(0, 0)
-        
-        # Destacar visualmente a conexão sendo arrastada
-        pen = QPen(QColor("#ff6b35"), 5, Qt.SolidLine, Qt.RoundCap)
-        connection.setPen(pen)
-        connection.setZValue(1000)  # Trazer para frente
-        
-        self.setCursor(Qt.ClosedHandCursor)
-
-    def _update_drag_connection(self, mouse_pos):
-        """Atualiza posição da conexão sendo arrastada"""
-        if not self._dragged_connection:
-            return
-        
-        # Calcular nova posição na cena
-        scene_pos = self.mapToScene(mouse_pos) - self._drag_offset
-        
-        # Para conexões, queremos ajustar visualmente, não mover o objeto real
-        # Vamos criar um offset visual que dá impressão de arrastar
-        source = self._dragged_connection.source
-        target = self._dragged_connection.target
-        
-        if source and target:
-            # Calcular centros
-            sc = source.sceneBoundingRect().center()
-            tc = target.sceneBoundingRect().center()
-            
-            # Adicionar offset para dar impressão de movimento
-            offset_x = scene_pos.x() - (sc.x() + tc.x()) / 2
-            offset_y = scene_pos.y() - (sc.y() + tc.y()) / 2
-            
-            # Limitar offset para não distorcer demais
-            max_offset = 50
-            offset_x = max(-max_offset, min(max_offset, offset_x))
-            offset_y = max(-max_offset, min(max_offset, offset_y))
-            
-            # Forçar atualização do caminho com offset visual
-            self._dragged_connection._visual_offset = QPointF(offset_x, offset_y)
-            self._dragged_connection.update_path()
-
-    def _end_drag_connection(self):
-        """Finaliza arrastar uma conexão"""
-        if not self._dragged_connection:
-            return
-        
-        self._dragging_connection = False
-        
-        # Restaurar aparência normal
-        pen = QPen(QColor("#0078d4"), 3, Qt.SolidLine, Qt.RoundCap)
-        self._dragged_connection.setPen(pen)
-        self._dragged_connection.setZValue(-1)  # Voltar para trás
-        
-        # Remover offset visual
-        if hasattr(self._dragged_connection, '_visual_offset'):
-            delattr(self._dragged_connection, '_visual_offset')
-        
-        self._dragged_connection.update_path()
-        self._dragged_connection = None
-        
-        self.setCursor(Qt.ArrowCursor)
 
 
 class ExportPreviewCanvas(InfiniteCanvas):
@@ -4475,7 +4397,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.23</b></p>
+<p><b>Versão 1.6.24</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 

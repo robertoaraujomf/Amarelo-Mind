@@ -1,6 +1,7 @@
-from PySide6.QtWidgets import QGraphicsPathItem, QStyle
+from PySide6.QtWidgets import QGraphicsPathItem, QGraphicsItem, QStyle
 from PySide6.QtCore import Qt, QPointF
-from PySide6.QtGui import QPen, QColor, QPainterPath, QPainter
+from PySide6.QtGui import (
+    QPen, QColor, QPainterPath, QPainterPathStroker, QPainter)
 import heapq
 import math
 
@@ -56,16 +57,82 @@ class SmartConnection(QGraphicsPathItem):
         self.setPen(QPen(QColor("#0078d4"), 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         self.setZValue(-1)  # Garante que a linha fique por baixo dos nós
         self.setAcceptHoverEvents(True)
+        # Seleção de conexões: somente por clique duplo preciso sobre a linha.
+        # Programaticamente (setSelected) a seleção é permitida; interações
+        # internas da cena (clique simples, laço, etc.) são bloqueadas.
+        self._allow_selection = False
+        self._hit_shape = None
+        self._hit_shape_key = None
         # Cache do caminho atual, usado para manter outras conexões afastadas.
         self._collider_segments = []
         self._collider_polyline = []
         self._route_points = []
         self.update_path()
 
+    def setPath(self, path):
+        super().setPath(path)
+        self._hit_shape = None
+        self._hit_shape_key = None
+
+    def _stroke_shape(self):
+        """Forma de acerto restrita à espessura real da linha desenhada."""
+        path = self.path()
+        if path.isEmpty():
+            return QPainterPath()
+        pen = self.pen()
+        key = (
+            pen.widthF(), pen.capStyle(), pen.joinStyle(), pen.miterLimit())
+        if self._hit_shape is None or self._hit_shape_key != key:
+            stroker = QPainterPathStroker()
+            # Largura real da caneta: o ponteiro precisa estar sobre o traço.
+            stroker.setWidth(max(1.0, pen.widthF()))
+            stroker.setCapStyle(pen.capStyle())
+            stroker.setJoinStyle(pen.joinStyle())
+            stroker.setMiterLimit(pen.miterLimit())
+            self._hit_shape = stroker.createStroke(path)
+            self._hit_shape_key = key
+        return self._hit_shape
+
+    def shape(self):
+        return self._stroke_shape()
+
+    def is_point_on_stroke(self, scene_pos):
+        """True apenas se o ponto da cena estiver sobre o traço da linha."""
+        if self.path().isEmpty():
+            return False
+        local_pos = self.mapFromScene(scene_pos)
+        return self._stroke_shape().contains(local_pos)
+
+    def itemChange(self, change, value):
+        # Impede que mecanismos automáticos da cena (clique simples, seleção
+        # retangular etc.) selecionem a conexão. A seleção explícita feita por
+        # setSelected() ativa _allow_selection temporariamente.
+        if (change == QGraphicsItem.ItemSelectedChange and value and
+                not self._allow_selection):
+            return False
+        return super().itemChange(change, value)
+
+    def setSelected(self, selected):
+        if selected:
+            if not (self.flags() & QGraphicsItem.ItemIsSelectable):
+                self.setFlag(QGraphicsItem.ItemIsSelectable, True)
+            self._allow_selection = True
+            try:
+                super().setSelected(True)
+            finally:
+                self._allow_selection = False
+        else:
+            super().setSelected(False)
+
+    def mousePressEvent(self, event):
+        # Clique simples nunca seleciona nem destaca a conexão.
+        event.accept()
+
     def mouseDoubleClickEvent(self, event):
-        """Permite selecionar a linha apenas com duplo clique."""
-        self.setFlag(QGraphicsPathItem.ItemIsSelectable, True)
-        self.setSelected(True)
+        """Seleciona a linha somente com duplo clique sobre o traço."""
+        if (event.button() == Qt.LeftButton and
+                self.is_point_on_stroke(event.scenePos())):
+            self.setSelected(True)
         event.accept()
 
     def set_style(self, style_mode):
