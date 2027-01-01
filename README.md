@@ -199,6 +199,7 @@ Use **Importar** para recuperar um mapa mental editável a partir de uma imagem 
 ### Movimento
 - **Mover Nó**: Click + Drag em nó selecionado
 - **Múltiplos**: Selecionar e arrastar
+- **Auto-pan**: Ao arrastar um objeto para fora da tela, a visualização acompanha automaticamente para mantê-lo visível
 
 ## 💡 Dicas e Truques
 

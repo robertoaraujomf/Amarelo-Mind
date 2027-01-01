@@ -709,6 +709,87 @@ class InfiniteCanvas(QGraphicsView):
             h_scroll.setRange(new_min_h, new_max_h)
             v_scroll.setRange(new_min_v, new_max_v)
 
+    @staticmethod
+    def _auto_pan_delta(rect_min, rect_max, view_min, view_max, margin):
+        """Deslocamento mínimo para manter o intervalo visível na viewport."""
+        if rect_max - rect_min + 2 * margin <= view_max - view_min:
+            if rect_min < view_min + margin:
+                return rect_min - (view_min + margin)
+            if rect_max > view_max - margin:
+                return rect_max - (view_max - margin)
+            return 0.0
+        # Objeto maior que a viewport: acompanha a borda na direção do arraste.
+        if rect_min > view_min:
+            return rect_min - view_min
+        if rect_max < view_max:
+            return rect_max - view_max
+        return 0.0
+
+    def _ensure_drag_items_visible(self, items):
+        """Auto-pan: mantém os itens arrastados completamente visíveis.
+
+        Se o arraste levar um item para fora da viewport, a viewport é
+        deslocada apenas o necessário para exibi-lo por inteiro. O ponto
+        inicial do arraste é compensado pelo deslocamento da cena para que
+        o objeto continue acompanhando o cursor sem deslocamento em loop.
+        """
+        if not items:
+            return
+
+        bounds = None
+        for item in items:
+            rect = item.sceneBoundingRect()
+            if not rect.isValid() or rect.isNull():
+                continue
+            bounds = QRectF(rect) if bounds is None else bounds.united(rect)
+        if bounds is None or bounds.isNull() or bounds.isEmpty():
+            return
+
+        visible = self.mapToScene(self.viewport().rect()).boundingRect()
+        if visible.width() <= 0 or visible.height() <= 0:
+            return
+
+        scale_x = abs(self.transform().m11()) or 1.0
+        scale_y = abs(self.transform().m22()) or 1.0
+        margin_px = 16.0
+        margin_x = margin_px / scale_x
+        margin_y = margin_px / scale_y
+        if visible.width() <= 2 * margin_x:
+            margin_x = 0.0
+        if visible.height() <= 2 * margin_y:
+            margin_y = 0.0
+
+        dx = self._auto_pan_delta(
+            bounds.left(), bounds.right(),
+            visible.left(), visible.right(), margin_x)
+        dy = self._auto_pan_delta(
+            bounds.top(), bounds.bottom(),
+            visible.top(), visible.bottom(), margin_y)
+        if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+            return
+
+        # Converte o deslocamento desejado em coordenadas da cena para
+        # incrementos inteiros das scrollbars (em pixels da viewport).
+        transform = self.viewportTransform()
+        origin = transform.map(QPointF(0.0, 0.0))
+        target = transform.map(QPointF(dx, dy))
+        pixel_dx = int(round(target.x() - origin.x()))
+        pixel_dy = int(round(target.y() - origin.y()))
+        if pixel_dx == 0 and pixel_dy == 0:
+            return
+
+        self._extend_scroll_range_if_needed()
+        h_scroll = self.horizontalScrollBar()
+        v_scroll = self.verticalScrollBar()
+        h_scroll.setValue(h_scroll.value() + pixel_dx)
+        v_scroll.setValue(v_scroll.value() + pixel_dy)
+        self._extend_scroll_range_if_needed()
+
+        new_visible = self.mapToScene(self.viewport().rect()).boundingRect()
+        shift = new_visible.topLeft() - visible.topLeft()
+        if self._drag_start_pos is not None:
+            self._drag_start_pos += shift
+
     def set_undo_stack(self, undo_stack):
         """Define o stack de Undo/Redo"""
         self.undo_stack = undo_stack
@@ -938,6 +1019,9 @@ class InfiniteCanvas(QGraphicsView):
 
             # Forçar atualização da cena para redesenhar as conexões
             self.scene().update()
+
+            # Acompanhar o item arrastado, movendo a viewport se necessário
+            self._ensure_drag_items_visible(moved_items)
             
             # Mostrar linhas de alinhamento para o item sendo arrastado se estiver ativo
             main_window = QApplication.activeWindow()
@@ -4510,7 +4594,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.26</b></p>
+<p><b>Versão 1.6.27</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 
