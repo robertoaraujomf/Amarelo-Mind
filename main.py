@@ -298,6 +298,11 @@ class ChangeTextHtmlCommand(QUndoCommand):
         from core.font_utils import (
             apply_font_from_html, normalize_html_fonts, resolve_style_family)
         node = self.item
+        # Preserva o cursor e a seleção de texto ao reaplicar o HTML
+        # (importante para formatações sucessivas em um trecho selecionado).
+        old_cursor = node.text.textCursor()
+        anchor = old_cursor.anchor()
+        position = old_cursor.position()
         node._suppress_text_undo = True
         try:
             html = normalize_html_fonts(html)
@@ -311,6 +316,15 @@ class ChangeTextHtmlCommand(QUndoCommand):
                 node.text.setFont(font)
             else:
                 apply_font_from_html(node.text, html)
+            doc = node.text.document()
+            max_pos = max(0, doc.characterCount() - 1)
+            new_anchor = max(0, min(anchor, max_pos))
+            new_position = max(0, min(position, max_pos))
+            cursor = QTextCursor(doc)
+            cursor.setPosition(new_anchor)
+            if new_position != new_anchor:
+                cursor.setPosition(new_position, QTextCursor.KeepAnchor)
+            node.text.setTextCursor(cursor)
             node.refresh_after_font_change()
         finally:
             node._suppress_text_undo = False
@@ -3281,11 +3295,9 @@ class AmareloMainWindow(QMainWindow):
 
         primary_node = focus_node if focus_node in targets else targets[0]
 
-        # Verificar se há seleção de texto no nó em foco
+        # Verificar se há seleção de texto no nó em foco/selecionado
         cursor = primary_node.text.textCursor()
-        has_text_selection = (focus_node is primary_node and
-                              cursor.hasSelection() and
-                              len(targets) == 1)
+        has_text_selection = cursor.hasSelection() and len(targets) == 1
 
         # Capturar o intervalo da seleção ANTES de abrir o diálogo
         selection_start = cursor.selectionStart() if has_text_selection else 0
@@ -4498,7 +4510,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.25</b></p>
+<p><b>Versão 1.6.26</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 
