@@ -825,6 +825,8 @@ class InfiniteCanvas(QGraphicsView):
                 item._suppress_connection_updates = False
             _update_connections_for_items(
                 self.scene(), selected, preview=False)
+            # Mantém o objeto visível também ao mover pelas setas
+            self._ensure_drag_items_visible(selected)
         else:
             # Pan da tela usando as scrollbars
             h_scroll = self.horizontalScrollBar()
@@ -4594,7 +4596,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.27</b></p>
+<p><b>Versão 1.6.28</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 
