@@ -191,8 +191,52 @@ class SelectionAwareTextItem(QGraphicsTextItem):
         super().keyReleaseEvent(event)
         self._check_selection()
     
+    def _main_undo_stack(self):
+        """Retorna o QUndoStack da janela principal que contém este item."""
+        scene = self.scene()
+        if scene is None:
+            return None
+        for view in scene.views():
+            stack = getattr(view, "undo_stack", None)
+            if stack is not None:
+                return stack
+        return None
+
+    @staticmethod
+    def _matches_key_sequence(event, seq_text):
+        if not seq_text:
+            return False
+        seq = QKeySequence(seq_text)
+        for i in range(seq.count()):
+            if event.keyCombination() == seq[i]:
+                return True
+        return False
+
     def keyPressEvent(self, event):
         """Trata eventos de teclado especiais como TAB"""
+        # Desfazer/refazer do texto precisa passar pelo QUndoStack global
+        # (botões da barra), em vez do histórico interno do QTextDocument.
+        stack = self._main_undo_stack()
+        if stack is not None:
+            view = self.scene().views()[0] if self.scene().views() else None
+            window = getattr(view, "main_window", None)
+            shortcuts = getattr(window, "custom_shortcuts", {}) or {}
+            undo_seq = shortcuts.get("Desfazer")
+            redo_seq = shortcuts.get("Refazer")
+            is_undo = event.matches(QKeySequence.StandardKey.Undo) or \
+                self._matches_key_sequence(event, undo_seq)
+            is_redo = event.matches(QKeySequence.StandardKey.Redo) or \
+                self._matches_key_sequence(event, redo_seq)
+            if is_undo and not is_redo:
+                if stack.canUndo():
+                    stack.undo()
+                event.accept()
+                return
+            if is_redo:
+                if stack.canRedo():
+                    stack.redo()
+                event.accept()
+                return
         if event.matches(QKeySequence.StandardKey.Paste) or (
                 event.key() == Qt.Key_Insert and
                 event.modifiers() & Qt.ShiftModifier):

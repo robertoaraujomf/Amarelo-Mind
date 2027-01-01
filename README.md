@@ -86,6 +86,7 @@ Selecione o nó e pressione um número de 1-9:
 | Refazer | Ctrl+Y | Refazer ação |
 | Copiar | Ctrl+C | Copia objetos/linhas selecionados (entre instâncias) ou como imagem PNG |
 | Colar | Ctrl+V | Cola objetos/linhas copiados, imagem ou texto no nó |
+| Procurar | Ctrl+F | Abre a janela de busca e substituição |
 | Deletar | Delete | Remove seleção |
 
 ### Objetos

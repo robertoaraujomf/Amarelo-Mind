@@ -2,6 +2,7 @@ import sys
 import os
 import json
 import math
+import time
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QGraphicsView, QGraphicsScene,
@@ -236,6 +237,17 @@ def generate_qss(theme):
 # ======================================================
 # COMANDOS UNDO/REDO
 # ======================================================
+def _node_text_snapshot(node):
+    """Retorna (HTML, fonte) atuais do texto de um nó."""
+    return node.text.document().toHtml(), QFont(node.text.font())
+
+
+def _mark_node_text_state_current(node):
+    """Registra o estado atual do texto como base para a próxima alteração."""
+    node._text_undo_baseline_html = node.text.document().toHtml()
+    node._text_undo_baseline_font = QFont(node.text.font())
+
+
 class ChangeNodeStyleCommand(QUndoCommand):
     """Comando para alterar o estilo/cor de fundo de um nó"""
     def __init__(self, item, old_state, new_state, description="Alterar estilo"):
@@ -261,15 +273,22 @@ class ChangeNodeStyleCommand(QUndoCommand):
 class ChangeTextHtmlCommand(QUndoCommand):
     """Comando para alterar o texto/estilo (HTML) de um nó"""
     def __init__(self, item, old_html, new_html, description="Alterar texto",
-                 old_font=None, new_font=None):
+                 old_font=None, new_font=None, skip_first_redo=False):
         super().__init__(description)
         self.item = item
         self.old_html = old_html
         self.new_html = new_html
         self.old_font = QFont(old_font) if old_font is not None else None
         self.new_font = QFont(new_font) if new_font is not None else None
+        # Alterações digitadas já estão aplicadas no documento quando o comando
+        # é criado; o primeiro redo não deve reaplicar o HTML (nem perder o cursor).
+        self._skip_first_redo = skip_first_redo
 
     def redo(self):
+        if self._skip_first_redo:
+            self._skip_first_redo = False
+            _mark_node_text_state_current(self.item)
+            return
         self._apply(self.new_html, self.new_font)
 
     def undo(self):
@@ -278,18 +297,24 @@ class ChangeTextHtmlCommand(QUndoCommand):
     def _apply(self, html, font):
         from core.font_utils import (
             apply_font_from_html, normalize_html_fonts, resolve_style_family)
-        html = normalize_html_fonts(html)
-        self.item.text.setHtml(html)
-        if font is not None:
-            font = QFont(font)
-            resolved = resolve_style_family(
-                font.family(), font.bold(), font.italic())
-            if resolved:
-                font.setFamily(resolved)
-            self.item.text.setFont(font)
-        else:
-            apply_font_from_html(self.item.text, html)
-        self.item.refresh_after_font_change()
+        node = self.item
+        node._suppress_text_undo = True
+        try:
+            html = normalize_html_fonts(html)
+            node.text.setHtml(html)
+            if font is not None:
+                font = QFont(font)
+                resolved = resolve_style_family(
+                    font.family(), font.bold(), font.italic())
+                if resolved:
+                    font.setFamily(resolved)
+                node.text.setFont(font)
+            else:
+                apply_font_from_html(node.text, html)
+            node.refresh_after_font_change()
+        finally:
+            node._suppress_text_undo = False
+            _mark_node_text_state_current(node)
 
 
 class ChangeFontCommand(QUndoCommand):
@@ -417,10 +442,20 @@ class PasteTextCommand(QUndoCommand):
         self.new_html = new_html
 
     def redo(self):
-        self.node.text.setHtml(self.new_html)
+        self._apply(self.new_html)
 
     def undo(self):
-        self.node.text.setHtml(self.old_html)
+        self._apply(self.old_html)
+
+    def _apply(self, html):
+        node = self.node
+        node._suppress_text_undo = True
+        try:
+            node.text.setHtml(html)
+            node.refresh_after_font_change()
+        finally:
+            node._suppress_text_undo = False
+            _mark_node_text_state_current(node)
 
 
 def _update_connections_for_items(scene, items, preview=False):
@@ -1311,6 +1346,7 @@ class AmareloMainWindow(QMainWindow):
         self.setContextMenuPolicy(Qt.NoContextMenu)
 
         self.undo_stack = QUndoStack(self)
+        self._active_text_edit = None
         self.current_file = None
         self.groups = []
         
@@ -1370,7 +1406,7 @@ class AmareloMainWindow(QMainWindow):
             "Cores": "",
             "Alinhar": "D",
             "Temas": "",
-            "Localizar": "Ctrl+F",
+            "Procurar": "Ctrl+F",
             # Botões da caixa de diálogo "Conectar ou desconectar" (tecla C).
             # Só ficam ativos enquanto o diálogo modal está aberto.
             "Conectar ou desconectar objetos": "",
@@ -1396,18 +1432,66 @@ class AmareloMainWindow(QMainWindow):
         self.update_button_states()
 
     def _connect_text_signals(self):
-        """Conecta sinais de seleção de texto em todos os itens StyledNode"""
+        """Conecta seleção e edição de texto dos StyledNode ao undo/redo."""
         for item in self.scene.items():
-            if isinstance(item, StyledNode):
-                if hasattr(item.text, 'selectionChanged'):
-                    try:
-                        item.text.selectionChanged.disconnect()
-                    except:
-                        pass  # Sinal não estava conectado
-                    item.text.selectionChanged.connect(self.update_button_states)
+            if not isinstance(item, StyledNode):
+                continue
+            if not getattr(item, "_text_undo_connected", False):
+                _mark_node_text_state_current(item)
+                item.text.document().contentsChanged.connect(
+                    lambda it=item: self._on_node_text_changed(it))
+                item._text_undo_connected = True
+            if hasattr(item.text, 'selectionChanged') and not getattr(
+                    item, "_text_selection_connected", False):
+                item.text.selectionChanged.connect(self.update_button_states)
+                item._text_selection_connected = True
+
+    def _on_node_text_changed(self, node):
+        """Registra alterações de texto feito pelo usuário no undo/redo global."""
+        if getattr(node, "_suppress_text_undo", False):
+            return
+        try:
+            current_html, current_font = _node_text_snapshot(node)
+            old_html = getattr(node, "_text_undo_baseline_html", None)
+            old_font = getattr(node, "_text_undo_baseline_font", None)
+            if old_html is None or old_font is None:
+                _mark_node_text_state_current(node)
+                return
+            if current_html == old_html and current_font == old_font:
+                return
+
+            now = time.monotonic()
+            active = self._active_text_edit
+            merge = (
+                active is not None and active[0] is node and
+                active[1] is not None and (now - active[2]) <= 0.8 and
+                self.undo_stack.index() > 0 and
+                self.undo_stack.command(self.undo_stack.index() - 1)
+                is active[1]
+            )
+            if merge:
+                cmd = active[1]
+                cmd.new_html = current_html
+                cmd.new_font = QFont(current_font)
+                self._active_text_edit = (node, cmd, now)
+                node._text_undo_baseline_html = current_html
+                node._text_undo_baseline_font = QFont(current_font)
+            else:
+                cmd = ChangeTextHtmlCommand(
+                    node, old_html, current_html, "Alterar texto",
+                    old_font=old_font, new_font=current_font,
+                    skip_first_redo=True)
+                self.undo_stack.push(cmd)
+                # push() emite indexChanged (que limpa o estado ativo);
+                # registra o novo agrupamento depois disso.
+                self._active_text_edit = (node, cmd, now)
+            self.update_button_states()
+        except RuntimeError:
+            pass
 
     def _on_undo_stack_changed(self, index):
         """Detecta mudanças no undo/redo para acionar autosave"""
+        self._active_text_edit = None
         if self.autosave_enabled and index != self._last_autosave_index:
             self._last_autosave_index = index
             # Resetar timer para evitar saves muito frequentes
@@ -1731,6 +1815,9 @@ class AmareloMainWindow(QMainWindow):
             try:
                 with open(shortcuts_file, "r", encoding="utf-8") as f:
                     saved = json.load(f)
+                    # Migração: o botão "Localizar" passou a se chamar "Procurar".
+                    if "Localizar" in saved and "Procurar" not in saved:
+                        saved["Procurar"] = saved["Localizar"]
                     for key, value in saved.items():
                         if key in self.custom_shortcuts:
                             self.custom_shortcuts[key] = value
@@ -1837,8 +1924,8 @@ class AmareloMainWindow(QMainWindow):
 
         tb.addSeparator()
 
-        # Botão Localizar
-        self.act_search = make_action("Localizar.png", "Localizar", self.show_search_dialog, "Localizar")
+        # Botão Procurar
+        self.act_search = make_action("Localizar.png", "Procurar", self.show_search_dialog, "Procurar")
 
         # Botão Teclas de Atalho
         make_action("TecladeAtalho.png", "Teclas de atalho", self.show_shortcuts_dialog)
@@ -1996,7 +2083,7 @@ class AmareloMainWindow(QMainWindow):
         # Botão Excluir: habilitado se há 1+ objeto selecionado
         self.act_delete.setEnabled(has_sel)
 
-        # Botão Localizar: habilitado se há pelo menos um objeto com conteúdo textual
+        # Botão Procurar: habilitado se há pelo menos um objeto com conteúdo textual
         can_search = False
         for item in self.scene.items():
             if isinstance(item, StyledNode):
@@ -2404,13 +2491,6 @@ class AmareloMainWindow(QMainWindow):
 
         self._show_non_modal(dialog)
 
-    def _connect_text_signals(self):
-        """Conecta sinais de seleção de texto de todos os StyledNode na cena"""
-        for item in self.scene.items():
-            if isinstance(item, StyledNode):
-                if hasattr(item.text, 'selectionChanged'):
-                    item.text.selectionChanged.connect(self.update_button_states)
-
     # --------------------------------------------------
     # FUNCIONALIDADES
     # --------------------------------------------------
@@ -2467,6 +2547,7 @@ class AmareloMainWindow(QMainWindow):
             node = StyledNode(pos.x(), pos.y())
             self.undo_stack.push(AddItemCommand(self.scene, node, "Adicionar objeto", self))
 
+        self._connect_text_signals()
         self.scene.clearSelection()
         node.setSelected(True)
         node.text.setFocus(Qt.OtherFocusReason)
@@ -2694,7 +2775,7 @@ class AmareloMainWindow(QMainWindow):
         return loose
 
     def _locate_node(self, item):
-        """Centraliza e dá zoom sobre um objeto (efeito semelhante ao Localizar)."""
+        """Centraliza e dá zoom sobre um objeto (efeito semelhante ao Procurar)."""
         self.scene.clearSelection()
         self.view.resetTransform()
         self.view.scale(1.0, 1.0)
@@ -2708,7 +2789,7 @@ class AmareloMainWindow(QMainWindow):
         """Avisa sobre objetos soltos e permite navegar até cada um deles.
 
         Enquanto houver objetos soltos, o desmembramento fica bloqueado.
-        O usuário pode percorrê-los com zoom (efeito Localizar) até que
+        O usuário pode percorrê-los com zoom (efeito Procurar) até que
         todos estejam conectados/removidos.
         """
         idx = getattr(self, "_loose_nav_index", 0)
@@ -3059,17 +3140,22 @@ class AmareloMainWindow(QMainWindow):
         self.update_button_states()
 
     def _paste_text_in_node(self, node, text_item, text):
-        old_html = node.text.toHtml()
-        cursor = text_item.textCursor()
-        # Limpar formato antes de colar para evitar realce branco
-        cursor.setCharFormat(QTextCharFormat())
-        cursor.insertText(text)
-        text_item.setTextCursor(cursor)
-        if hasattr(text_item, "_clear_text_highlight"):
-            text_item._clear_text_highlight()
-        new_html = node.text.toHtml()
-        self.undo_stack.push(PasteTextCommand(
-            node, old_html, new_html, "Colar texto"))
+        old_html, old_font = _node_text_snapshot(node)
+        node._suppress_text_undo = True
+        try:
+            cursor = text_item.textCursor()
+            # Limpar formato antes de colar para evitar realce branco
+            cursor.setCharFormat(QTextCharFormat())
+            cursor.insertText(text)
+            text_item.setTextCursor(cursor)
+            if hasattr(text_item, "_clear_text_highlight"):
+                text_item._clear_text_highlight()
+            new_html, new_font = _node_text_snapshot(node)
+        finally:
+            node._suppress_text_undo = False
+        if old_html != new_html or old_font != new_font:
+            self.undo_stack.push(PasteTextCommand(
+                node, old_html, new_html, "Colar texto"))
         self.update_button_states()
 
     def _paste_payload(self, data):
@@ -3221,26 +3307,29 @@ class AmareloMainWindow(QMainWindow):
             for target_node in targets:
                 old_html = target_node.text.document().toHtml()
                 old_font = QFont(target_node.text.font())
+                target_node._suppress_text_undo = True
+                try:
+                    if has_text_selection and target_node is primary_node:
+                        cursor = QTextCursor(target_node.text.document())
+                        cursor.setPosition(selection_start)
+                        cursor.setPosition(selection_end, QTextCursor.KeepAnchor)
+                        cursor.mergeCharFormat(fmt)
+                        target_node.text.setTextCursor(cursor)
+                    else:
+                        # Aplicar a formatação ao objeto inteiro (documento todo)
+                        target_node.text.setFont(font)
+                        doc_cursor = QTextCursor(target_node.text.document())
+                        doc_cursor.select(QTextCursor.SelectionType.Document)
+                        doc_cursor.mergeCharFormat(fmt)
+                        doc_cursor.clearSelection()
+                        doc_cursor.movePosition(QTextCursor.MoveOperation.End)
+                        target_node.text.setTextCursor(doc_cursor)
 
-                if has_text_selection and target_node is primary_node:
-                    cursor = QTextCursor(target_node.text.document())
-                    cursor.setPosition(selection_start)
-                    cursor.setPosition(selection_end, QTextCursor.KeepAnchor)
-                    cursor.mergeCharFormat(fmt)
-                    target_node.text.setTextCursor(cursor)
-                else:
-                    # Aplicar a formatação ao objeto inteiro (documento todo)
-                    target_node.text.setFont(font)
-                    doc_cursor = QTextCursor(target_node.text.document())
-                    doc_cursor.select(QTextCursor.SelectionType.Document)
-                    doc_cursor.mergeCharFormat(fmt)
-                    doc_cursor.clearSelection()
-                    doc_cursor.movePosition(QTextCursor.MoveOperation.End)
-                    target_node.text.setTextCursor(doc_cursor)
-
-                target_node.refresh_after_font_change()
-                new_html = target_node.text.document().toHtml()
-                new_font = QFont(target_node.text.font())
+                    target_node.refresh_after_font_change()
+                    new_html = target_node.text.document().toHtml()
+                    new_font = QFont(target_node.text.font())
+                finally:
+                    target_node._suppress_text_undo = False
 
                 if old_html != new_html or old_font != new_font:
                     commands.append(ChangeTextHtmlCommand(
@@ -3310,9 +3399,13 @@ class AmareloMainWindow(QMainWindow):
                 old_html = target_node.text.document().toHtml()
                 fmt = QTextCharFormat()
                 fmt.setForeground(color)
-                cursor.mergeCharFormat(fmt)
-                target_node.text.setTextCursor(cursor)
-                new_html = target_node.text.document().toHtml()
+                target_node._suppress_text_undo = True
+                try:
+                    cursor.mergeCharFormat(fmt)
+                    target_node.text.setTextCursor(cursor)
+                    new_html = target_node.text.document().toHtml()
+                finally:
+                    target_node._suppress_text_undo = False
                 cmd = ChangeTextHtmlCommand(target_node, old_html, new_html, "Mudar cor do texto")
                 self.undo_stack.push(cmd)
                 self.undo_stack.endMacro()
@@ -3470,6 +3563,7 @@ class AmareloMainWindow(QMainWindow):
         if self.persistence.load_from_file(path, self.scene, self):
             self._update_window_title()
             self._update_custom_colors_from_scene()
+            self._connect_text_signals()
             return True
         else:
             QMessageBox.critical(self, "Erro", f"Falha ao carregar o projeto: {os.path.basename(path)}")
@@ -3504,6 +3598,7 @@ class AmareloMainWindow(QMainWindow):
                 self._last_autosave_index = self.undo_stack.index()  # Resetar index
                 if self.persistence.load_from_file(path, self.scene, self):
                     self._update_window_title()
+                    self._connect_text_signals()
                 else:
                     QMessageBox.critical(self, "Erro", f"Falha ao carregar o projeto: {os.path.basename(path)}")
             else:
@@ -3512,6 +3607,7 @@ class AmareloMainWindow(QMainWindow):
                 new_win.current_file = path
                 if new_win.persistence.load_from_file(path, new_win.scene, new_win):
                     new_win._update_window_title()
+                    new_win._connect_text_signals()
                     new_win.show()
                 else:
                     QMessageBox.critical(new_win, "Erro", f"Falha ao carregar o projeto: {os.path.basename(path)}")
@@ -3759,24 +3855,29 @@ class AmareloMainWindow(QMainWindow):
             doc = item.text.document()
             old_html = item.text.toHtml()
             old_font = QFont(item.text.font())
-            count = 0
-            pos = 0
-            while True:
-                found = doc.find(query, pos)
-                if found.isNull():
-                    break
-                found.insertText(replacement)
-                count += 1
-                pos = found.position()
-                if not replace_all:
-                    break
-            if count == 0:
-                return None
-            new_html = item.text.toHtml()
-            # Desfaz a alteração direta; o comando de undo aplica o resultado.
-            item.text.setHtml(old_html)
-            item.text.setFont(old_font)
-            item.refresh_after_font_change()
+            item._suppress_text_undo = True
+            try:
+                count = 0
+                pos = 0
+                while True:
+                    found = doc.find(query, pos)
+                    if found.isNull():
+                        break
+                    found.insertText(replacement)
+                    count += 1
+                    pos = found.position()
+                    if not replace_all:
+                        break
+                if count == 0:
+                    return None
+                new_html = item.text.toHtml()
+                # Desfaz a alteração direta; o comando de undo aplica o resultado.
+                item.text.setHtml(old_html)
+                item.text.setFont(old_font)
+                item.refresh_after_font_change()
+            finally:
+                item._suppress_text_undo = False
+                _mark_node_text_state_current(item)
             return count, old_html, new_html, old_font
 
         # Função de busca
@@ -3968,7 +4069,7 @@ class AmareloMainWindow(QMainWindow):
             "Adicionar", "Título", "Conectar", "Linhas", "Ocultar", "Excluir",
             "Fonte", "Cores",
             "Alinhar", "Temas",
-            "Localizar",
+            "Procurar",
             # Botões da caixa de diálogo aberta pela tecla "Conectar"
             "Conectar ou desconectar objetos", "Desmembrar mapa mental",
             "Conectar a outro mapa mental"
@@ -4182,7 +4283,7 @@ class AmareloMainWindow(QMainWindow):
             if hasattr(self, 'act_themes'):
                 self.act_themes.setShortcut(self.custom_shortcuts.get("Temas", ""))
             
-            self.act_search.setShortcut(self.custom_shortcuts.get("Localizar", ""))
+            self.act_search.setShortcut(self.custom_shortcuts.get("Procurar", ""))
             
             if hasattr(self, 'act_hide'):
                 self.act_hide.setShortcut(self.custom_shortcuts.get("Ocultar", ""))
@@ -4397,7 +4498,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.24</b></p>
+<p><b>Versão 1.6.25</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 
