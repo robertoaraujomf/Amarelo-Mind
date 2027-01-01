@@ -248,6 +248,35 @@ def _mark_node_text_state_current(node):
     node._text_undo_baseline_font = QFont(node.text.font())
 
 
+def _nodes_with_text_selection(scene):
+    """Retorna os nós que possuem texto selecionado, em ordem de leitura."""
+    if scene is None:
+        return []
+    nodes = []
+    for item in scene.items():
+        if not isinstance(item, StyledNode):
+            continue
+        cursor = item.text.textCursor()
+        if cursor.hasSelection() and cursor.selectionStart() != cursor.selectionEnd():
+            nodes.append(item)
+    nodes.sort(key=lambda n: (
+        n.sceneBoundingRect().top(), n.sceneBoundingRect().left()))
+    return nodes
+
+
+def _clear_text_selections(scene, except_text=None):
+    """Limpa a seleção de texto de todos os nós (exceto o item informado)."""
+    if scene is None:
+        return
+    for item in scene.items():
+        if not isinstance(item, StyledNode) or item.text is except_text:
+            continue
+        cursor = item.text.textCursor()
+        if cursor.hasSelection():
+            cursor.clearSelection()
+            item.text.setTextCursor(cursor)
+
+
 class ChangeNodeStyleCommand(QUndoCommand):
     """Comando para alterar o estilo/cor de fundo de um nó"""
     def __init__(self, item, old_state, new_state, description="Alterar estilo"):
@@ -672,6 +701,8 @@ class InfiniteCanvas(QGraphicsView):
         self._drag_start_pos = None
         self._is_dragging = False
         
+        self._additive_text_drag = False
+        self._text_drag_active = False
         # Configurar scrollbars com alcance expandido
         self._setup_expanded_scrollbars()
     
@@ -867,12 +898,7 @@ class InfiniteCanvas(QGraphicsView):
         if not isinstance(item_clicked, (StyledNode, Handle)) and text_parent is None:
             # Clicou fora de qualquer item útil
             # Limpar seleção de texto
-            for item in self.scene().items():
-                if isinstance(item, StyledNode):
-                    cursor = item.text.textCursor()
-                    if cursor.hasSelection():
-                        cursor.clearSelection()
-                        item.text.setTextCursor(cursor)
+            _clear_text_selections(self.scene())
             # Reexibir objetos ocultos ao clicar em espaço vazio
             main_window = QApplication.activeWindow()
             if hasattr(main_window, 'reveal_all_items'):
@@ -898,10 +924,31 @@ class InfiniteCanvas(QGraphicsView):
         
         # BOTÃO ESQUERDO
         if event.button() == Qt.LeftButton:
+            ctrl_pressed = bool(event.modifiers() & Qt.ControlModifier)
+
+            # Windows-like: com um texto já selecionado, Ctrl + arrastar em
+            # outro bloco de texto adiciona uma nova seleção sem perder as
+            # anteriores. Só entra nesse modo quando já há seleção de texto.
+            if (ctrl_pressed and text_parent is not None and
+                    _nodes_with_text_selection(self.scene())):
+                node = text_parent
+                if not node.isSelected():
+                    node.setSelected(True)
+                node.text.setTextInteractionFlags(Qt.TextEditorInteraction)
+                self._dragging_item = None
+                self._is_dragging = False
+                self._additive_text_drag = True
+                self._text_drag_active = True
+                super().mousePressEvent(event)
+                return
+
             # Clique na caixa de texto de um nó já selecionado: deixa o
             # QGraphicsTextItem posicionar o cursor / selecionar texto.
             if (text_parent is not None and text_parent.isSelected() and
-                    not (event.modifiers() & Qt.ControlModifier)):
+                    not ctrl_pressed):
+                _clear_text_selections(self.scene(), except_text=text_parent.text)
+                self._additive_text_drag = False
+                self._text_drag_active = True
                 super().mousePressEvent(event)
                 return
 
@@ -1038,6 +1085,11 @@ class InfiniteCanvas(QGraphicsView):
     def mouseReleaseEvent(self, event):
         # Limpar linhas de alinhamento
         self.alignment_guides.clear_guides()
+
+        if self._text_drag_active and event.button() == Qt.LeftButton:
+            super().mouseReleaseEvent(event)
+            self._text_drag_active = False
+            self._additive_text_drag = False
         
         # Se estava fazendo seleção retangular (botão direito)
         if event.button() == Qt.RightButton and self.dragMode() == QGraphicsView.RubberBandDrag:
@@ -2137,11 +2189,13 @@ class AmareloMainWindow(QMainWindow):
         # Verificar se há foco em um texto dentro de um nó
         focus_item = self.scene.focusItem()
         is_text_in_node = isinstance(focus_item, QGraphicsTextItem) and isinstance(focus_item.parentItem(), StyledNode)
+        has_text_selection = bool(_nodes_with_text_selection(self.scene))
         
         # Botões Fonte e Cores habilitados se:
         # - Há um nó selecionado, OU
-        # - Há foco em um texto dentro de um nó
-        can_format = (has_styled_node or is_text_in_node) and not has_media_selected
+        # - Há foco em um texto dentro de um nó, OU
+        # - Há texto selecionado em um ou mais blocos
+        can_format = (has_styled_node or is_text_in_node or has_text_selection) and not has_media_selected
 
         self.act_font.setEnabled(can_format)
         self.act_colors.setEnabled(can_format)
@@ -2153,8 +2207,8 @@ class AmareloMainWindow(QMainWindow):
 
         # Botão Copiar: habilitado se há texto com seleção OU objetos/linhas
         # selecionados (copiar objetos para clipboard interno + imagem PNG)
-        can_copy = False
-        if focus_item and isinstance(focus_item, QGraphicsTextItem):
+        can_copy = has_text_selection
+        if not can_copy and focus_item and isinstance(focus_item, QGraphicsTextItem):
             if focus_item.textCursor().hasSelection():
                 can_copy = True
         if any(isinstance(item, (StyledNode, MediaItem, SmartConnection))
@@ -3198,7 +3252,13 @@ class AmareloMainWindow(QMainWindow):
     def copy_content(self):
         clipboard = QApplication.clipboard()
 
-        # 1. Texto com seleção ativa dentro de um nó: copia como texto.
+        # 1. Texto com seleção ativa em um ou mais blocos: copia como texto.
+        selected_text_nodes = _nodes_with_text_selection(self.scene)
+        if selected_text_nodes:
+            parts = [node.text.textCursor().selectedText()
+                     for node in selected_text_nodes]
+            clipboard.setText("\n".join(parts))
+            return
         focus_item = self.scene.focusItem()
         if isinstance(focus_item, QGraphicsTextItem) and focus_item.textCursor().hasSelection():
             clipboard.setText(focus_item.textCursor().selectedText())
@@ -3360,8 +3420,9 @@ class AmareloMainWindow(QMainWindow):
         self._paste_text_in_node(node, node.text, text)
 
     def change_font(self):
-        # Determinar os nós alvo: o nó em foco (edição de texto) ou todos os
-        # objetos selecionados.
+        # Nós com texto selecionado (inclusive múltiplos blocos escolhidos
+        # com Ctrl) têm prioridade; sem seleção de texto, usa o nó em foco
+        # ou os objetos selecionados, aplicando ao documento inteiro.
         focus_node = None
         focus_item = self.scene.focusItem()
         if isinstance(focus_item, QGraphicsTextItem):
@@ -3369,33 +3430,40 @@ class AmareloMainWindow(QMainWindow):
             if isinstance(parent, StyledNode):
                 focus_node = parent
 
-        selected_nodes = [item for item in self.scene.selectedItems()
-                          if isinstance(item, StyledNode)]
-        targets = list(selected_nodes)
-        if focus_node is not None and focus_node not in targets:
-            targets.insert(0, focus_node)
-        if not targets and focus_node is not None:
-            targets = [focus_node]
-        if not targets:
-            return
+        text_nodes = _nodes_with_text_selection(self.scene)
+        has_text_selection = bool(text_nodes)
+        if has_text_selection:
+            targets = list(text_nodes)
+            primary_node = focus_node if focus_node in targets else targets[0]
+        else:
+            selected_nodes = [item for item in self.scene.selectedItems()
+                              if isinstance(item, StyledNode)]
+            targets = list(selected_nodes)
+            if focus_node is not None and focus_node not in targets:
+                targets.insert(0, focus_node)
+            if not targets and focus_node is not None:
+                targets = [focus_node]
+            if not targets:
+                return
+            primary_node = focus_node if focus_node in targets else targets[0]
 
-        primary_node = focus_node if focus_node in targets else targets[0]
-
-        # Verificar se há seleção de texto no nó em foco/selecionado
-        cursor = primary_node.text.textCursor()
-        has_text_selection = cursor.hasSelection() and len(targets) == 1
-
-        # Capturar o intervalo da seleção ANTES de abrir o diálogo
-        selection_start = cursor.selectionStart() if has_text_selection else 0
-        selection_end = cursor.selectionEnd() if has_text_selection else 0
+        # Capturar os intervalos das seleções ANTES de abrir o diálogo
+        selection_ranges = {}
+        if has_text_selection:
+            for node in targets:
+                cur = node.text.textCursor()
+                selection_ranges[node] = (
+                    cur.selectionStart(), cur.selectionEnd())
 
         # Passar a fonte e o formato do cursor para o diálogo
         current_font = primary_node.text.font()
+        cursor_format = None
         if has_text_selection:
+            cursor = primary_node.text.textCursor()
             cf = cursor.charFormat()
             if cf.font().family():
                 current_font = cf.font()
-        cursor_format = cursor.charFormat() if has_text_selection else None
+            cursor_format = cf
 
         def _apply_font(font, fmt, ok):
             if not ok or fmt is None or font is None:
@@ -3407,10 +3475,15 @@ class AmareloMainWindow(QMainWindow):
                 old_font = QFont(target_node.text.font())
                 target_node._suppress_text_undo = True
                 try:
-                    if has_text_selection and target_node is primary_node:
-                        cursor = QTextCursor(target_node.text.document())
-                        cursor.setPosition(selection_start)
-                        cursor.setPosition(selection_end, QTextCursor.KeepAnchor)
+                    if has_text_selection and target_node in selection_ranges:
+                        start, end = selection_ranges[target_node]
+                        doc = target_node.text.document()
+                        max_pos = max(0, doc.characterCount() - 1)
+                        start = max(0, min(start, max_pos))
+                        end = max(0, min(end, max_pos))
+                        cursor = QTextCursor(doc)
+                        cursor.setPosition(start)
+                        cursor.setPosition(end, QTextCursor.KeepAnchor)
                         cursor.mergeCharFormat(fmt)
                         target_node.text.setTextCursor(cursor)
                     else:
@@ -3453,21 +3526,12 @@ class AmareloMainWindow(QMainWindow):
                 target_connection = item
                 break
 
-        if not target_connection:
-            focus_item = self.scene.focusItem()
-            if isinstance(focus_item, QGraphicsTextItem):
-                parent = focus_item.parentItem()
-                if isinstance(parent, StyledNode):
-                    target_node = parent
-
-            if not target_node:
-                for item in self.scene.selectedItems():
-                    if isinstance(item, StyledNode):
-                        target_node = item
-                        break
-
-        if not target_node and not target_connection:
-            return
+        focus_item = self.scene.focusItem()
+        focus_node = None
+        if isinstance(focus_item, QGraphicsTextItem):
+            parent = focus_item.parentItem()
+            if isinstance(parent, StyledNode):
+                focus_node = parent
 
         from core.dialogs import ColorPickerDialog
 
@@ -3486,46 +3550,86 @@ class AmareloMainWindow(QMainWindow):
                 current_color, self, callback=_apply_connection_color)
             return
 
-        cursor = target_node.text.textCursor()
-        has_text_selection = cursor.hasSelection()
+        # Textos selecionados (um ou vários blocos com Ctrl): aplica a cor
+        # apenas aos trechos selecionados de cada bloco.
+        text_nodes = _nodes_with_text_selection(self.scene)
+        if text_nodes:
+            primary_node = focus_node if focus_node in text_nodes else text_nodes[0]
+            selection_ranges = {}
+            for node in text_nodes:
+                cur = node.text.textCursor()
+                selection_ranges[node] = (
+                    cur.selectionStart(), cur.selectionEnd())
 
-        if has_text_selection:
+            cursor = primary_node.text.textCursor()
+            initial_color = cursor.charFormat().foreground().color()
+            if not initial_color.isValid():
+                initial_color = QColor("#000000")
+
             def _apply_text_color(color, ok):
                 if not ok or color is None:
                     return
-                self.undo_stack.beginMacro("Mudar cor do texto")
-                old_html = target_node.text.document().toHtml()
-                fmt = QTextCharFormat()
-                fmt.setForeground(color)
-                target_node._suppress_text_undo = True
-                try:
-                    cursor.mergeCharFormat(fmt)
-                    target_node.text.setTextCursor(cursor)
-                    new_html = target_node.text.document().toHtml()
-                finally:
-                    target_node._suppress_text_undo = False
-                cmd = ChangeTextHtmlCommand(target_node, old_html, new_html, "Mudar cor do texto")
-                self.undo_stack.push(cmd)
-                self.undo_stack.endMacro()
+                commands = []
+                for node in text_nodes:
+                    old_html = node.text.document().toHtml()
+                    node._suppress_text_undo = True
+                    try:
+                        start, end = selection_ranges[node]
+                        doc = node.text.document()
+                        max_pos = max(0, doc.characterCount() - 1)
+                        start = max(0, min(start, max_pos))
+                        end = max(0, min(end, max_pos))
+                        cur = QTextCursor(doc)
+                        cur.setPosition(start)
+                        cur.setPosition(end, QTextCursor.KeepAnchor)
+                        fmt = QTextCharFormat()
+                        fmt.setForeground(color)
+                        cur.mergeCharFormat(fmt)
+                        node.text.setTextCursor(cur)
+                        new_html = doc.toHtml()
+                    finally:
+                        node._suppress_text_undo = False
+                    if old_html != new_html:
+                        commands.append(ChangeTextHtmlCommand(
+                            node, old_html, new_html,
+                            "Mudar cor do texto"))
+
+                if commands:
+                    self.undo_stack.beginMacro("Mudar cor do texto")
+                    for cmd in commands:
+                        self.undo_stack.push(cmd)
+                    self.undo_stack.endMacro()
+                self.scene.update()
 
             ColorPickerDialog.get_color_value(
-                QColor("#000000"), self, callback=_apply_text_color)
-        else:
-            initial_color = QColor(target_node.custom_color) if target_node.custom_color else QColor("#FFFFFF")
+                initial_color, self, callback=_apply_text_color)
+            return
 
-            def _apply_background_color(color, ok):
-                if not ok or color is None:
-                    return
-                self.undo_stack.beginMacro("Mudar cor de fundo")
-                old_state = {'node_type': target_node.node_type, 'custom_color': target_node.custom_color}
-                new_state = {'node_type': target_node.node_type, 'custom_color': color.name()}
-                cmd = ChangeNodeStyleCommand(target_node, old_state, new_state)
-                self.undo_stack.push(cmd)
-                self.undo_stack.endMacro()
+        target_node = focus_node
+        if not target_node:
+            for item in self.scene.selectedItems():
+                if isinstance(item, StyledNode):
+                    target_node = item
+                    break
 
-            ColorPickerDialog.get_color_value(
-                initial_color, self, callback=_apply_background_color)
-    
+        if not target_node:
+            return
+
+        initial_color = QColor(target_node.custom_color) if target_node.custom_color else QColor("#FFFFFF")
+
+        def _apply_background_color(color, ok):
+            if not ok or color is None:
+                return
+            self.undo_stack.beginMacro("Mudar cor de fundo")
+            old_state = {'node_type': target_node.node_type, 'custom_color': target_node.custom_color}
+            new_state = {'node_type': target_node.node_type, 'custom_color': color.name()}
+            cmd = ChangeNodeStyleCommand(target_node, old_state, new_state)
+            self.undo_stack.push(cmd)
+            self.undo_stack.endMacro()
+
+        ColorPickerDialog.get_color_value(
+            initial_color, self, callback=_apply_background_color)
+
     def toggle_shadow(self):
         items = [item for item in self.scene.selectedItems() if isinstance(item, StyledNode)]
         if items:
@@ -4596,7 +4700,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.28</b></p>
+<p><b>Versão 1.6.29</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 
