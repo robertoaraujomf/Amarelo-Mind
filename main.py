@@ -277,6 +277,33 @@ def _clear_text_selections(scene, except_text=None):
             item.text.setTextCursor(cursor)
 
 
+def _word_range_at_cursor(text_item):
+    """Retorna (início, fim) da palavra sob o cursor, ou None."""
+    cursor = text_item.textCursor()
+    if cursor.hasSelection():
+        return None
+    word_cursor = QTextCursor(cursor)
+    word_cursor.select(QTextCursor.SelectionType.WordUnderCursor)
+    if not word_cursor.hasSelection():
+        return None
+    selected = word_cursor.selectedText()
+    if not any(ch.isalnum() or ch == '_' for ch in selected):
+        return None
+    return word_cursor.selectionStart(), word_cursor.selectionEnd()
+
+
+def _char_format_at_range(text_item, start, end):
+    """Formato do primeiro caractere de um intervalo não vazio."""
+    doc = text_item.document()
+    max_pos = max(0, doc.characterCount() - 1)
+    start = max(0, min(start, max_pos))
+    end = max(start + 1, min(end, max_pos))
+    cursor = QTextCursor(doc)
+    cursor.setPosition(start)
+    cursor.setPosition(end, QTextCursor.KeepAnchor)
+    return cursor.charFormat()
+
+
 class ChangeNodeStyleCommand(QUndoCommand):
     """Comando para alterar o estilo/cor de fundo de um nó"""
     def __init__(self, item, old_state, new_state, description="Alterar estilo"):
@@ -3421,8 +3448,9 @@ class AmareloMainWindow(QMainWindow):
 
     def change_font(self):
         # Nós com texto selecionado (inclusive múltiplos blocos escolhidos
-        # com Ctrl) têm prioridade; sem seleção de texto, usa o nó em foco
-        # ou os objetos selecionados, aplicando ao documento inteiro.
+        # com Ctrl) têm prioridade; sem seleção de texto, a palavra sob o
+        # cursor de edição é tratada como selecionada. Por fim, usa o nó em
+        # foco ou os objetos selecionados, aplicando ao documento inteiro.
         focus_node = None
         focus_item = self.scene.focusItem()
         if isinstance(focus_item, QGraphicsTextItem):
@@ -3432,9 +3460,22 @@ class AmareloMainWindow(QMainWindow):
 
         text_nodes = _nodes_with_text_selection(self.scene)
         has_text_selection = bool(text_nodes)
+        word_mode = False
+        word_range = None
+        word_cursor_position = None
+        if not has_text_selection and focus_node is not None:
+            word_range = _word_range_at_cursor(focus_node.text)
+            if word_range is not None:
+                word_mode = True
+                word_cursor_position = focus_node.text.textCursor().position()
+        has_text_range = has_text_selection or word_mode
+
         if has_text_selection:
             targets = list(text_nodes)
             primary_node = focus_node if focus_node in targets else targets[0]
+        elif word_mode:
+            targets = [focus_node]
+            primary_node = focus_node
         else:
             selected_nodes = [item for item in self.scene.selectedItems()
                               if isinstance(item, StyledNode)]
@@ -3454,6 +3495,8 @@ class AmareloMainWindow(QMainWindow):
                 cur = node.text.textCursor()
                 selection_ranges[node] = (
                     cur.selectionStart(), cur.selectionEnd())
+        elif word_mode:
+            selection_ranges[focus_node] = word_range
 
         # Passar a fonte e o formato do cursor para o diálogo
         current_font = primary_node.text.font()
@@ -3461,6 +3504,12 @@ class AmareloMainWindow(QMainWindow):
         if has_text_selection:
             cursor = primary_node.text.textCursor()
             cf = cursor.charFormat()
+            if cf.font().family():
+                current_font = cf.font()
+            cursor_format = cf
+        elif word_mode:
+            cf = _char_format_at_range(
+                primary_node.text, word_range[0], word_range[1])
             if cf.font().family():
                 current_font = cf.font()
             cursor_format = cf
@@ -3475,7 +3524,7 @@ class AmareloMainWindow(QMainWindow):
                 old_font = QFont(target_node.text.font())
                 target_node._suppress_text_undo = True
                 try:
-                    if has_text_selection and target_node in selection_ranges:
+                    if has_text_range and target_node in selection_ranges:
                         start, end = selection_ranges[target_node]
                         doc = target_node.text.document()
                         max_pos = max(0, doc.characterCount() - 1)
@@ -3485,7 +3534,14 @@ class AmareloMainWindow(QMainWindow):
                         cursor.setPosition(start)
                         cursor.setPosition(end, QTextCursor.KeepAnchor)
                         cursor.mergeCharFormat(fmt)
-                        target_node.text.setTextCursor(cursor)
+                        if word_mode:
+                            # Preserva a posição original do cursor de edição
+                            restore = QTextCursor(doc)
+                            restore.setPosition(
+                                max(0, min(word_cursor_position, max_pos)))
+                            target_node.text.setTextCursor(restore)
+                        else:
+                            target_node.text.setTextCursor(cursor)
                     else:
                         # Aplicar a formatação ao objeto inteiro (documento todo)
                         target_node.text.setFont(font)
@@ -3550,19 +3606,35 @@ class AmareloMainWindow(QMainWindow):
                 current_color, self, callback=_apply_connection_color)
             return
 
-        # Textos selecionados (um ou vários blocos com Ctrl): aplica a cor
-        # apenas aos trechos selecionados de cada bloco.
+        # Textos selecionados (um ou vários blocos com Ctrl) ou palavra sob o
+        # cursor de edição: aplica a cor apenas aos trechos correspondentes.
         text_nodes = _nodes_with_text_selection(self.scene)
+        word_mode = False
+        word_range = None
+        word_cursor_position = None
+        if not text_nodes and focus_node is not None:
+            word_range = _word_range_at_cursor(focus_node.text)
+            if word_range is not None:
+                word_mode = True
+                text_nodes = [focus_node]
+                word_cursor_position = focus_node.text.textCursor().position()
         if text_nodes:
             primary_node = focus_node if focus_node in text_nodes else text_nodes[0]
             selection_ranges = {}
-            for node in text_nodes:
-                cur = node.text.textCursor()
-                selection_ranges[node] = (
-                    cur.selectionStart(), cur.selectionEnd())
+            if word_mode:
+                selection_ranges[focus_node] = word_range
+            else:
+                for node in text_nodes:
+                    cur = node.text.textCursor()
+                    selection_ranges[node] = (
+                        cur.selectionStart(), cur.selectionEnd())
 
-            cursor = primary_node.text.textCursor()
-            initial_color = cursor.charFormat().foreground().color()
+            if word_mode:
+                fmt_initial = _char_format_at_range(
+                    primary_node.text, word_range[0], word_range[1])
+            else:
+                fmt_initial = primary_node.text.textCursor().charFormat()
+            initial_color = fmt_initial.foreground().color()
             if not initial_color.isValid():
                 initial_color = QColor("#000000")
 
@@ -3585,7 +3657,14 @@ class AmareloMainWindow(QMainWindow):
                         fmt = QTextCharFormat()
                         fmt.setForeground(color)
                         cur.mergeCharFormat(fmt)
-                        node.text.setTextCursor(cur)
+                        if word_mode:
+                            # Preserva a posição original do cursor de edição
+                            restore = QTextCursor(doc)
+                            restore.setPosition(
+                                max(0, min(word_cursor_position, max_pos)))
+                            node.text.setTextCursor(restore)
+                        else:
+                            node.text.setTextCursor(cur)
                         new_html = doc.toHtml()
                     finally:
                         node._suppress_text_undo = False
@@ -4700,7 +4779,7 @@ class AmareloMainWindow(QMainWindow):
         about_text = """
 <h2>Amarelo Mind</h2>
 
-<p><b>Versão 1.6.29</b></p>
+<p><b>Versão 1.6.30</b></p>
 
 <p>Um aplicativo de mapa mental moderno e intuitivo.</p>
 

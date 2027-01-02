@@ -195,6 +195,7 @@ Use **Importar** para recuperar um mapa mental editável a partir de uma imagem 
 - **Multi-seleção**: Ctrl + Click
 - **Seleção Retangular**: Click + Drag em área vazia
 - **Seleção de Texto em Vários Blocos**: Selecione um trecho de texto e, segurando `Ctrl`, arraste sobre o texto de outros blocos para adicionar seleções sem perder as anteriores; formatação e cópia consideram todos os trechos selecionados
+- **Formatação pela Palavra do Cursor**: Com o cursor de texto posicionado em uma palavra, aplicar fonte ou cor age sobre essa palavra como se ela estivesse selecionada com o mouse
 - **Desselecionar Tudo**: Escape ou Click em área vazia
 
 ### Movimento
